@@ -1,11 +1,12 @@
-# Source Previous-Trial Semantics
+# Trial histories
 
-`R/all_indexed.csv` is built from heterogeneous source files, so previous-trial fields are not audited with one universal row-lag rule.
+The constructor numbers raw records before sorting or selecting response events. History is resolved before practice, accuracy, correctness, RT and cell-balance exclusions. Use the unfiltered indexed file to audit lag reconstruction.
 
-- `zeng`: previous fields are computed in `R/mverse_indexed.Rmd` after sorting by participant and `trial_index`; first participant trial has missing previous fields.
-- `zhang`: previous fields are computed after filtering to response trials, then sorting by participant, `block_index`, and `trial_index`; first participant response trial has missing previous fields.
-- `yang`: probe rows inherit previous probe semantics from the source task structure. The construction groups by `subj_code`, sorts by `trial_index`, and uses the probe-offset lag (`n = 5`) before filtering to probe rows.
-- `primeprobe`: the Bognar source file already supplies `prev_congruent`; `mverse_indexed.Rmd` preserves that source field as `prev_cong` and computes `prev_correct` within participant row order.
-- `flanker`: the Bognar source file already supplies `prev_congruent`; `mverse_indexed.Rmd` preserves that source field as `prev_cong` and computes `prev_correct` within participant row order.
+| Study | Boundary and previous-event rule |
+| --- | --- |
+| Zeng | Sort by trial index and start a new block at each recorded first trial, even when the condition stays the same. |
+| Zhang | Increment the block at pause and practice-pause events. Use the previous response within that block. |
+| Yang | Select probes, split at gaps other than five index units and at transitions into or out of practice. Retain the previous probe within the block. |
+| Prime–probe and flanker | Retain supplied previous congruency, derive previous correctness in recorded participant order, and flag disagreement with the prior recorded congruency. There are no reliable internal block labels. |
 
-The design-integrity audit therefore treats `flanker`, `primeprobe`, and `yang` previous-congruency fields as source-supplied/task-structured semantics rather than simple previous row lags in the reduced combined table. Any future stronger audit should compare against the original task event logs, not only against adjacent rows in `all_indexed.csv`.
+Source-provided labels can describe events absent from the export. A disagreement is a sensitivity flag. Rerun with `--exclude-disagreements` to see how omitting those rows changes eligibility and estimates.

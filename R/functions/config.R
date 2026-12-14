@@ -10,6 +10,7 @@ load_config <- function(mode = "local",
 
   raw <- yaml::read_yaml(config_path)
 
+  if (!mode %in% names(raw$modes)) stop("Unknown mode ", mode)
   # Start with defaults from top-level sections
   config <- list(
     mode = mode,
@@ -18,10 +19,15 @@ load_config <- function(mode = "local",
 
     # Data
     raw_csv = raw$data$raw_csv,
+    rebuild = isTRUE(raw$data$rebuild),
+    raw_dir = raw$data$raw_dir,
+    exclude_disagreements = isTRUE(raw$data$exclude_disagreements),
+    null_scale = raw$analysis$null_scale %||% "raw",
+    calibration = raw$calibration,
     n_participants = raw$data$n_participants,
     n_trials = raw$data$n_trials,
     random_seed = raw$data$random_seed,
-    use_simulated_data = raw$data$use_simulated %||% TRUE,
+    use_simulated_data = raw$data$use_simulated %||% FALSE,
 
     # Analysis axes
     sample_sizes = as.numeric(raw$analysis$sample_sizes),
@@ -70,7 +76,14 @@ load_config <- function(mode = "local",
     }
   }
 
+  for (axis in c("effects", "slope_sd", "serial_correlation", "study_offsets")) {
+    config$calibration[[axis]] <- as.numeric(config$calibration[[axis]])
+  }
   # Ensure numeric types
+  for (name in c("n_subsamples", "n_workers", "model_chunk_size", "n_participants", "n_trials", "random_seed")) {
+    value <- config[[name]]
+    if (length(value) != 1L || !is.finite(value) || value != floor(value)) stop("Expected integer ", name)
+  }
   config$sample_sizes <- as.numeric(config$sample_sizes)
   config$n_subsamples <- as.integer(config$n_subsamples)
   config$n_workers <- as.integer(config$n_workers)
@@ -78,6 +91,29 @@ load_config <- function(mode = "local",
   config$n_participants <- as.integer(config$n_participants)
   config$n_trials <- as.integer(config$n_trials)
 
+  # Include the stopping policy in the model key, independent of scheduling.
+  budget <- config$singular_maxfun
+  if (!is.null(budget)) {
+    if (!is.numeric(budget) || length(budget) != 1L || !is.finite(budget) ||
+        budget < 30 || budget > .Machine$integer.max || budget != floor(budget))
+      stop("singular_maxfun must be an integer of at least 30")
+    for (name in names(config$models)) {
+      spec <- config$models[[name]]
+      if (spec$type != "lmm") next
+      if (!identical(spec$control$optimizer, "bobyqa") || budget > spec$control$optCtrl$maxfun)
+        stop("singular_maxfun requires bobyqa and cannot exceed its maxfun")
+      config$models[[name]]$singular_maxfun <- as.integer(budget)
+    }
+  }
+
+  if (!is.null(config$replicates) && mode != "calibration") stop("--replicates requires calibration mode")
+  if (mode == "calibration" && !is.null(overrides$raw_csv)) stop("--raw-csv cannot be used with calibration")
+  if (config$exclude_disagreements && (!config$rebuild || config$use_simulated_data || mode == "calibration"))
+    stop("Disagreement sensitivity requires raw studies")
+  if (!is.null(config$pilot_per_study)) {
+    n <- config$pilot_per_study
+    stopifnot(length(n) == 1L, is.finite(n), n > 0, n == floor(n))
+  }
   validate_config(config)
   config
 }
@@ -100,7 +136,7 @@ find_config_yaml <- function() {
 #' Build model specifications from YAML
 build_model_specs <- function(models_yaml) {
   optimizer <- models_yaml$lmm_optimizer %||% list()
-  make_lmer_check <- getFromNamespace(".makeCC", "lme4")
+  make_lmer_check <- function(action, tol) list(action = action, tol = tol)
   control <- list(
     optimizer = optimizer$name %||% "bobyqa",
     check.conv.grad = make_lmer_check("warning", tol = optimizer$check_conv_grad_tol %||% 1e-5),
@@ -112,6 +148,7 @@ build_model_specs <- function(models_yaml) {
   specs <- list()
   for (name in setdiff(names(models_yaml), "lmm_optimizer")) {
     m <- models_yaml[[name]]
+    if (identical(m$enabled, FALSE)) next
     spec <- list(
       type = m$type,
       formula_full = m$formula_full
@@ -130,47 +167,31 @@ build_model_specs <- function(models_yaml) {
 #' Validate configuration
 validate_config <- function(config) {
   stopifnot(
-    "mode must be test/local/focused/resampling_pilot/hpc" = config$mode %in% c("test", "local", "focused", "resampling_pilot", "hpc"),
+    config$null_scale %in% c("raw", "log"),
+    length(config$alpha) == 1L, is.finite(config$alpha), config$alpha > 0, config$alpha < 1,
+    config$n_subsamples >= 1L, all(config$sample_sizes > 0 & config$sample_sizes <= 1),
+    config$random_seed >= 0, config$random_seed <= .Machine$integer.max,
+    length(normalize_effect_condition(config$effect_conditions)) > 0L,
+    length(normalize_transformation(config$transformations)) > 0L,
+    length(normalize_outlier(config$outlier_methods)) > 0L,
     "n_participants >= 1" = config$n_participants >= 1,
     "n_trials >= 1" = config$n_trials >= 1,
     "n_workers >= 1" = config$n_workers >= 1,
     "model_chunk_size >= 1" = config$model_chunk_size >= 1,
     "sample_sizes non-empty" = length(config$sample_sizes) > 0,
-    "models non-empty" = length(config$models) > 0
+    "models non-empty" = length(config$models) > 0,
+    all(vapply(config$models, function(m) m$type %in% c("lmm", "lm", "rmanova"), TRUE)),
+    config$log_level %in% c("error", "warn", "info", "debug", "trace"),
+    config$rust_threads >= 0
   )
-  invisible(config)
-}
-
-#' Parse CLI arguments
-#'
-#' Returns mode, config path, and no other overrides —
-#' overrides are already baked into the resolved YAML by multiverse.sh.
-parse_cli <- function(args = commandArgs(trailingOnly = TRUE)) {
-  result <- list(
-    mode = "local",
-    config_path = find_config_yaml()
-  )
-
-  i <- 1L
-  while (i <= length(args)) {
-    arg <- args[i]
-    nxt <- if (i < length(args)) args[i + 1L] else NULL
-
-    switch(arg,
-      "--mode" = {
-        result$mode <- nxt
-        i <- i + 2L
-      },
-      "--config" = {
-        result$config_path <- nxt
-        i <- i + 2L
-      },
-      {
-        i <- i + 1L
-      }
-    )
+  for (axis in c("sample_sizes", "transformations", "outlier_methods", "effect_conditions", "strip_methods")) {
+    if (anyDuplicated(config[[axis]])) stop("Duplicated values in ", axis)
   }
-  result
+  if ("null_interaction" %in% config$effect_conditions) {
+    stopifnot(length(config$strip_methods) > 0L)
+    normalize_strip_method(config$strip_methods, rep("null_interaction", length(config$strip_methods)))
+  }
+  invisible(config)
 }
 
 #' Generate all branch combinations
@@ -188,47 +209,33 @@ parse_cli <- function(args = commandArgs(trailingOnly = TRUE)) {
 generate_all_branches <- function(config) {
   log_pipeline(logger::INFO, "Generating branch specifications")
 
-  # Build subsample grid: at 1.0, only 1 subsample
-  subsample_grid <- purrr::map_dfr(config$sample_sizes, function(ss) {
-    n_sub <- if (abs(ss - 1.0) < 1e-6) 1L else config$n_subsamples
-    tidyr::expand_grid(
-      sample_size = ss,
-      subsample_id = seq_len(n_sub)
-    )
-  })
-
-  # Present branches use the unstripped data with strip_method = "none".
-  branches_direct <- tidyr::expand_grid(
-    subsample_grid,
-    transformation = config$transformations,
-    outlier = config$outlier_methods,
-    model = names(config$models),
-    effect_condition = "present",
-    strip_method = "none"
+  # Format each fraction once. Keep the original model-major ordering within
+  # each draw so a branch index still identifies the same analysis.
+  sizes <- config$sample_sizes
+  counts <- ifelse(sizes == 1, 1L, config$n_subsamples)
+  draws <- tibble::tibble(sample_size = rep(sizes, counts), subsample_id = sequence(counts))
+  effects <- config$effect_conditions
+  if (is.null(effects)) effects <- c("present", "null_interaction")
+  models <- names(config$models)
+  if (any(grepl("__", models, fixed = TRUE))) stop("Model names cannot contain '__'")
+  expand <- function(effect, methods) {
+    tidyr::expand_grid(draws, transformation = normalize_transformation(config$transformations),
+                       outlier = normalize_outlier(config$outlier_methods), model = models,
+                       effect_condition = effect, strip_method = methods)
+  }
+  methods <- as.character(config$strip_methods)
+  branches <- dplyr::bind_rows(
+    if ("present" %in% effects) expand("present", "none"),
+    if ("null_interaction" %in% effects)
+      expand("null_interaction", normalize_strip_method(methods, rep("null_interaction", length(methods))))
   )
-
-  # null_interaction: real strip methods
-  branches_stripped <- tidyr::expand_grid(
-    subsample_grid,
-    transformation = config$transformations,
-    outlier = config$outlier_methods,
-    model = names(config$models),
-    effect_condition = "null_interaction",
-    strip_method = config$strip_methods
-  )
-
-  branches <- dplyr::bind_rows(branches_direct, branches_stripped) |>
-    dplyr::mutate(
-      # Branch ID includes model (unique per R fitting target)
-      branch_id = compose_branch_id(
-        sample_size, subsample_id, transformation, outlier,
-        model, effect_condition, strip_method
-      ),
-      # Data ID excludes model (unique per Rust processing unit)
-      data_id = data_id_from_branch_id(branch_id),
-      n_total_branches = dplyr::n()
-    ) |>
-    tibble::rowid_to_column("idx")
+  labels <- trimws(format_sample_size_for_rust(sizes))
+  prefix <- with(branches, paste(labels[match(sample_size, sizes)], subsample_id, transformation, outlier, sep = "__"))
+  suffix <- with(branches, paste(effect_condition, strip_method, sep = "__"))
+  branches$branch_id <- paste(prefix, trimws(branches$model), suffix, sep = "__")
+  branches$data_id <- paste(prefix, suffix, sep = "__")
+  branches$n_total_branches <- nrow(branches)
+  branches <- tibble::rowid_to_column(branches, "idx")
 
   # Validate constraints
   stopifnot(
@@ -334,111 +341,4 @@ get_model_spec <- function(config, model_name) {
   }
 
   spec
-}
-
-# ============================================================================
-# TARGETS PIPELINE OPTIONS
-# ============================================================================
-
-#' Configure targets pipeline options
-#'
-configure_targets <- function(config, paths) {
-  log_pipeline(logger::INFO, "Configuring targets pipeline")
-
-  controller <- create_crew_controller(config, paths)
-
-  targets::tar_option_set(
-    tidy_eval = TRUE,
-    packages = character(),
-    format = "rds",
-    repository = "local",
-    iteration = "list",
-    error = "continue", # Don't stop entire pipeline on branch error
-    deployment = "worker",
-    resources = targets::tar_resources(
-      crew = targets::tar_resources_crew(
-        controller = controller$name
-      )
-    ),
-    workspace_on_error = TRUE,
-    seed = config$random_seed,
-    controller = controller,
-    envir = parent.frame()
-  )
-
-  log_pipeline(logger::DEBUG, "Targets pipeline configured with {config$n_workers} workers")
-  invisible(controller)
-}
-
-# ============================================================================
-# CREW OPTIONS
-# ============================================================================
-
-#' Create crew controller configuration
-#'
-#' @param config Configuration list
-#'
-#' @return crew_controller object
-#'
-create_crew_controller <- function(config, paths) {
-  if (config$is_hpc) {
-    slurm <- config$slurm
-    worker <- slurm$worker
-    log_pipeline(logger::INFO, "Creating SLURM crew controller ({config$n_workers} workers)")
-
-    script_lines <- c(
-      "export OMP_NUM_THREADS=1",
-      "export MKL_NUM_THREADS=1",
-      "export OPENBLAS_NUM_THREADS=1",
-      "export RAYON_NUM_THREADS=1",
-      "export MALLOC_ARENA_MAX=2"
-    )
-    if (!is.null(slurm$bashrc_source) && nzchar(slurm$bashrc_source)) {
-      bashrc <- path.expand(slurm$bashrc_source)
-      # crew.cluster may run these lines under /bin/sh, so use POSIX dot instead of bash `source`.
-      script_lines <- c(script_lines, sprintf("[ -f %s ] && . %s > /dev/null", shQuote(bashrc), shQuote(bashrc)))
-    }
-
-    crew.cluster::crew_controller_slurm(
-      name = "multiverse_slurm",
-      workers = config$n_workers,
-
-      # Retire idle workers quickly after targets finishes dispatching chunks.
-      # Long model chunks are protected by seconds_timeout, not idle time.
-      seconds_idle = 120,
-      seconds_timeout = as.integer(worker$time_min * 60),
-
-      # SLURM resource allocation
-      options_cluster = crew.cluster::crew_options_slurm(
-        verbose = FALSE,
-        script_directory = paths$logs,
-        script_lines = script_lines,
-        log_output = "/dev/null",
-        log_error = file.path(paths$logs, "crew_worker_%A.err"),
-        memory_gigabytes_required = worker$mem_gb,
-        cpus_per_task = worker$cpus,
-        time_minutes = worker$time_min,
-        partition = slurm$partition
-      ),
-      options_metrics = crew::crew_options_metrics(
-        path = paths$logs
-      )
-    )
-  } else {
-    log_pipeline(logger::INFO, "Creating local crew controller ({config$n_workers} workers)")
-
-    crew::crew_controller_local(
-      name = "multiverse_local",
-      workers = config$n_workers,
-      seconds_idle = 300,
-      seconds_timeout = 5 * 24 * 60 * 60,
-      options_local = crew::crew_options_local(
-        log_directory = paths$logs,
-        log_join = FALSE
-      ),
-      options_metrics = crew::crew_options_metrics(
-        path = paths$logs
-      )
-    )
-  }
 }

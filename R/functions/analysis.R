@@ -1,3 +1,4 @@
+# Historical CSV compatibility only. Current empirical reports are in reporting.R.
 # R/functions/analysis.R - Results Aggregation & Discovery Rate Analysis
 # Multiverse Analysis: Results Aggregation & Discovery Rate Analysis
 #
@@ -48,7 +49,8 @@ allowed_combinations_filter <- function(df) {
 #' Applies allowed-combination and singularity filters, then attaches all
 #' derived columns used downstream. Every subsequent function receives this
 #' prepared frame and does not re-filter.
-prepare_analysis_df <- function(results_df) {
+prepare_analysis_df <- function(results_df, alpha = 0.05) {
+  if (!"random_slope_var" %in% names(results_df)) results_df$random_slope_var <- NA_real_
   if (!"fallback_level" %in% names(results_df)) results_df$fallback_level <- NA_character_
   if (!"preservation_pass" %in% names(results_df)) results_df$preservation_pass <- NA
   if (!"nullification_verdict" %in% names(results_df)) results_df$nullification_verdict <- NA_character_
@@ -56,7 +58,7 @@ prepare_analysis_df <- function(results_df) {
     allowed_combinations_filter() %>%
     dplyr::mutate(
       # --- convergence (rmANOVA: null_converged is NA → treat as TRUE) ---
-      converged_both = full_converged & dplyr::coalesce(null_converged, TRUE),
+      converged_both = dplyr::coalesce(full_converged, FALSE),
       is_singular = dplyr::case_when(
         error ~ NA,
         "full_is_singular" %in% names(.) & !is.na(full_is_singular) ~ full_is_singular,
@@ -66,7 +68,7 @@ prepare_analysis_df <- function(results_df) {
         !is.na(random_slope_var) & random_slope_var == 0 ~ TRUE,
         TRUE ~ FALSE
       ),
-      numerically_usable = !error & converged_both & !is_singular,
+      numerically_usable = !error & converged_both & !is_singular & is.finite(main_p_value) & between(main_p_value, 0, 1),
 
       # --- effect-type flags (mutually exclusive after allowed_combinations) ---
       is_true_effect = (effect_condition == "present"),
@@ -85,13 +87,13 @@ prepare_analysis_df <- function(results_df) {
       ),
       preservation_pass = dplyr::coalesce(preservation_pass, NA),
       nullification_verdict = dplyr::coalesce(nullification_verdict, NA_character_),
-      has_fallback_sensitivity = !is.na(fallback_level),
+      has_fallback_sensitivity = !is.na(fallback_level) & !fallback_level %in% c("not_attempted", "unavailable", "error"),
       primary_inference_only = TRUE,
       is_interpretable_nullifier = effect_condition == "null_interaction" &
         nullification_verdict == "interpretable_nullifier",
       model_type = derive_model(model),
       is_significant = dplyr::if_else(
-        numerically_usable, main_p_value < 0.05, NA
+        numerically_usable, main_p_value < alpha, NA
       ),
       aic_improvement = dplyr::if_else(numerically_usable, -AIC_diff, NA_real_),
       bic_improvement = dplyr::if_else(numerically_usable, -BIC_diff, NA_real_),
@@ -350,17 +352,13 @@ compute_failure_aware_nullification_rates <- function(prepared_df, alpha = 0.05)
     dplyr::filter(is_null_effect) %>%
     dplyr::mutate(
       sig_primary = numerically_usable & !is.na(main_p_value) & main_p_value < alpha,
-      usable_nonsignificant = numerically_usable & !sig_primary,
-      non_converged = !error & !converged_both,
-      singular = !error & converged_both & dplyr::coalesce(is_singular, FALSE),
+      usable_nonsignificant = numerically_usable & is.finite(main_p_value) & !sig_primary,
+      non_converged = !error & !converged_both & !dplyr::coalesce(is_singular, FALSE),
+      singular = !error & dplyr::coalesce(is_singular, FALSE),
       extraction_or_preprocessing_error = error,
       other_invalid = !sig_primary & !usable_nonsignificant & !non_converged & !singular & !extraction_or_preprocessing_error,
-      interpretable_fpr_source = dplyr::coalesce(is_interpretable_nullifier, FALSE),
-      rate_label = dplyr::if_else(
-        interpretable_fpr_source,
-        "nullification-based FPR",
-        "diagnostic nullification detection rate"
-      )
+      interpretable_fpr_source = FALSE,
+      rate_label = "empirical nullification detection"
     )
 
   group_vars <- c(
@@ -495,7 +493,7 @@ compute_roc_metrics_by_outlier <- function(prepared_df, alpha = 0.05) {
 #' the modeled subset produce infinite log-odds and enormous standard
 #' errors. Grouping them prevents separation while preserving the
 #' information that these methods behave differently.
-prepare_model_data <- function(df, alpha = 0.05) {
+prepare_multiverse_regression_data <- function(df, alpha = 0.05) {
   df %>%
     dplyr::mutate(
       sig = as.integer(main_p_value < alpha),
@@ -601,7 +599,7 @@ model_multiverse <- function(prepared_df, alpha = 0.05) {
   # ---- POWER model (present condition only) ----
   present_df <- usable %>%
     dplyr::filter(is_true_effect) %>%
-    prepare_model_data(alpha = alpha)
+    prepare_multiverse_regression_data(alpha = alpha)
 
   models$power <- fit_with_optional_re(
     present_df, formula_sig_re, formula_sig,
@@ -614,7 +612,7 @@ model_multiverse <- function(prepared_df, alpha = 0.05) {
   for (nt in null_types) {
     null_df <- usable %>%
       dplyr::filter(null_type == nt) %>%
-      prepare_model_data(alpha = alpha)
+      prepare_multiverse_regression_data(alpha = alpha)
 
     safe_name <- gsub(":", "_", nt)
     models[[paste0("fpr_", safe_name)]] <- fit_with_optional_re(
@@ -830,7 +828,7 @@ detect_specification_inconsistencies <- function(prepared_df, alpha = 0.05) {
     dplyr::arrange(dplyr::desc(is_inconsistent), dplyr::desc(pct_failed))
 }
 
-summarise_by_factor <- function(prepared_df, group_vars, label = "factor") {
+summarise_by_factor <- function(prepared_df, group_vars, label = "factor", alpha = 0.05) {
   health <- prepared_df %>%
     dplyr::group_by(
       dplyr::across(dplyr::all_of(c(group_vars, "effect_condition", "null_type")))
@@ -849,7 +847,7 @@ summarise_by_factor <- function(prepared_df, group_vars, label = "factor") {
     ) %>%
     dplyr::summarise(
       n = dplyr::n(),
-      n_significant = sum(main_p_value < 0.05, na.rm = TRUE),
+      n_significant = sum(main_p_value < alpha, na.rm = TRUE),
       pct_significant = 100 * n_significant / n,
       mean_estimate = mean(main_estimate, na.rm = TRUE),
       median_estimate = median(main_estimate, na.rm = TRUE),
@@ -867,7 +865,7 @@ summarise_by_factor <- function(prepared_df, group_vars, label = "factor") {
     ))))
 }
 
-create_summary_table <- function(prepared_df) {
+create_summary_table <- function(prepared_df, alpha = 0.05) {
   prepared_df %>%
     dplyr::group_by(model_type, transformation, effect_condition, null_type) %>%
     dplyr::summarise(
@@ -877,7 +875,7 @@ create_summary_table <- function(prepared_df) {
       pct_significant = dplyr::if_else(
         n_usable > 0,
         100 * sum(
-          main_p_value[numerically_usable] < 0.05,
+          main_p_value[numerically_usable] < alpha,
           na.rm = TRUE
         ) / n_usable,
         NA_real_
@@ -921,7 +919,7 @@ analyze_multiverse_results <- function(results_df, diagnostics_df = NULL, alpha 
     }
     results_df <- join_nullification_diagnostics(results_df, diagnostics_df)
   }
-  prepared <- prepare_analysis_df(results_df)
+  prepared <- prepare_analysis_df(results_df, alpha = alpha)
   power_tables <- compute_power_tables(prepared, alpha = alpha)
   fpr_tables <- compute_fpr_tables(prepared, alpha = alpha)
   # mv_models <- model_multiverse(prepared, alpha = alpha)
@@ -977,12 +975,12 @@ analyze_multiverse_results <- function(results_df, diagnostics_df = NULL, alpha 
       nullification_failure_aware_rates = compute_failure_aware_nullification_rates(prepared, alpha = alpha),
       roc_metrics = compute_roc_metrics(prepared, alpha = alpha),
       roc_metrics_by_outlier = compute_roc_metrics_by_outlier(prepared, alpha = alpha),
-      by_outlier = summarise_by_factor(prepared, c("outlier", "transformation")),
-      by_sample_size = summarise_by_factor(prepared, c("sample_size", "transformation")),
-      by_model = summarise_by_factor(prepared, c("model_type", "transformation")),
+      by_outlier = summarise_by_factor(prepared, c("outlier", "transformation"), alpha = alpha),
+      by_sample_size = summarise_by_factor(prepared, c("sample_size", "transformation"), alpha = alpha),
+      by_model = summarise_by_factor(prepared, c("model_type", "transformation"), alpha = alpha),
       spec_curve = specification_curve_data(prepared),
       spec_inconsistencies = detect_specification_inconsistencies(prepared, alpha = alpha),
-      summary_table = create_summary_table(prepared),
+      summary_table = create_summary_table(prepared, alpha = alpha),
       model_diagnostics = diagnostics_tbl,
       results_with_diag = prepared
     ),

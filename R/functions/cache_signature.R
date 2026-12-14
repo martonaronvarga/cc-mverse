@@ -66,9 +66,12 @@ processed_cache_payload <- function(config, paths, branch_specs, input_csv) {
   expected_data_ids <- sort(unique(as.character(branch_specs$data_id)))
 
   list(
-    schema_version = 3L,
+    schema_version = 4L,
+    sources = file_manifest(c(list.files(file.path(paths$root, "rust", "src"), recursive = TRUE, full.names = TRUE),
+                              file.path(paths$root, "rust", c("Cargo.lock", "Cargo.toml"))), paths$root),
     processing_config = list(
       raw_csv = config$raw_csv,
+      null_scale = config$null_scale,
       random_seed = config$random_seed,
       sample_sizes = as.numeric(config$sample_sizes),
       n_subsamples = as.integer(config$n_subsamples),

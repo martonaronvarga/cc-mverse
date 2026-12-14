@@ -5,6 +5,7 @@ source_path <- function(path) {
   file.path("R", path)
 }
 source(source_path(file.path("functions", "paths.R")))
+source(source_path(file.path("functions", "logging.R")))
 source(source_path(file.path("functions", "nullification_diagnostics.R")))
 source(source_path(file.path("functions", "shuffle_adversarial_diagnostics.R")))
 

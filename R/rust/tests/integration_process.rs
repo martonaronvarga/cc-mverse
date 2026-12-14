@@ -1,6 +1,3 @@
-use assert_cmd::cargo::CommandCargoExt;
-use assert_cmd::prelude::*;
-use predicates::prelude::*;
 use tempfile::TempDir;
 
 use std::fs;
@@ -10,21 +7,7 @@ use polars::prelude::*;
 
 mod helpers;
 
-#[derive(Debug, serde::Deserialize)]
-struct ProcessingResult {
-    branch_id: String,
-    sample_size: f64,
-    transformation: String,
-    outlier_method: String,
-    effect_condition: String,
-    strip_method: String,
-    n_rows_input: usize,
-    n_rows_output: usize,
-    n_rows_removed: usize,
-    processing_time_ms: u128,
-    success: bool,
-    error_message: Option<String>,
-}
+use multiverse_analysis::ProcessingResult;
 
 // Embed fixtures and write to temp files so tests are self-contained.
 const SMALL_INPUT_CSV: &str = include_str!("fixtures/small_input.csv");
@@ -49,7 +32,7 @@ fn processing_happy_path_produces_expected_files_and_metadata() {
     // Write embedded fixture to temp file
     let input = write_fixture(&tempdir, "small_input.csv", SMALL_INPUT_CSV);
 
-    let mut cmd = std::process::Command::cargo_bin("process").expect("find process binary");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_process"));
     cmd.arg("--input")
         .arg(&input)
         .arg("--output-dir")
@@ -130,7 +113,7 @@ fn shuffle_preserves_group_multiset_within_participant_and_cong() {
 
     let input = write_fixture(&tempdir, "small_input.csv", SMALL_INPUT_CSV);
 
-    let mut cmd = std::process::Command::cargo_bin("process").expect("find process binary");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_process"));
     cmd.arg("--input")
         .arg(&input)
         .arg("--output-dir")
@@ -156,7 +139,7 @@ fn shuffle_preserves_group_multiset_within_participant_and_cong() {
     );
 
     // Find the one output parquet
-    let mut candidates: Vec<PathBuf> = fs::read_dir(output_dir)
+    let candidates: Vec<PathBuf> = fs::read_dir(output_dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -206,7 +189,7 @@ fn missing_columns_cause_validation_error() {
     // Write missing-cols fixture
     let input = write_fixture(&tempdir, "missing_cols.csv", MISSING_COLS_CSV);
 
-    let mut cmd = std::process::Command::cargo_bin("process").expect("find process binary");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_process"));
     cmd.arg("--input")
         .arg(&input)
         .arg("--output-dir")
@@ -223,4 +206,98 @@ fn missing_columns_cause_validation_error() {
         "stderr should mention missing columns, got: {}",
         stderr
     );
+}
+
+#[test]
+fn samples_match_across_conditions_shards_and_thread_counts() {
+    let dir = TempDir::new().unwrap();
+    let mut csv = String::from("participant_id,cong,prev_cong,rt,source_row,trial_index\n");
+    for i in 0..400 {
+        csv.push_str(&format!(
+            "{:03},{},{},{},{},{}\n",
+            i / 20,
+            if i % 2 == 0 { 1 } else { -1 },
+            if i % 4 < 2 { 1 } else { -1 },
+            400 + i,
+            i,
+            i % 20
+        ));
+    }
+    let input = write_fixture(&dir, "trials.csv", &csv);
+    let mut expected = None;
+    for (threads, sharded) in [("1", false), ("2", true)] {
+        let out = dir.path().join(threads);
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_process"));
+        cmd.arg("--input").arg(&input).arg("--output-dir").arg(&out)
+        .args(["--threads",threads,"--sample-sizes","0.5,1","--transformations","no_log_rt",
+        "--outliers","none","--strip-methods","shuffle,additive_qmap,additive_qmap_trial_bin,local_mean_residual,local_median_residual"]);
+        if sharded {
+            cmd.args(["--task-id", "0", "--task-count", "2"]);
+        }
+        let result = cmd.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let mut n = 0;
+        for path in fs::read_dir(out).unwrap().map(|x| x.unwrap().path()) {
+            if !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("processed__0.5__")
+            {
+                continue;
+            }
+            let y = read_parquet_df(&path);
+            let rows = y
+                .column("source_row")
+                .unwrap()
+                .i64()
+                .unwrap()
+                .into_no_null_iter()
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 200);
+            assert!(rows.windows(2).all(|x| x[0] < x[1]));
+            let ids = y
+                .column("participant_id")
+                .unwrap()
+                .str()
+                .unwrap()
+                .into_no_null_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(ids.iter().all(|s| s.len() == 3));
+            let actual = (ids, rows);
+            assert_eq!(&actual, expected.get_or_insert(actual.clone()));
+            n += 1;
+        }
+        assert_eq!(n, 6);
+    }
+}
+
+#[test]
+fn invalid_trials_are_rejected_before_sampling() {
+    for row in [
+        "p1,1,,350",
+        "p1,,1,500",
+        "p1,1,1,0",
+        "p1,1,1,NaN",
+        "p1,1,1,",
+        " ,1,1,400",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let csv = format!("participant_id,cong,prev_cong,rt\n{row}\n");
+        let input = write_fixture(&dir, "bad.csv", &csv);
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_process"))
+            .arg("--input")
+            .arg(input)
+            .arg("--output-dir")
+            .arg(dir.path())
+            .output()
+            .unwrap()
+            .status;
+        assert!(!status.success(), "{row}");
+    }
 }

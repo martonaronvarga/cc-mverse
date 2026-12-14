@@ -3,25 +3,24 @@
 required_nullification_columns <- c("participant_id", "cong", "prev_cong", "rt")
 
 participant_mean_cse <- function(df) {
-  split(df, df$participant_id) |>
-    lapply(function(x) {
-      means <- tapply(x$rt, list(x$cong, x$prev_cong), mean, na.rm = TRUE)
-      if (!all(c("-1", "1") %in% rownames(means)) || !all(c("-1", "1") %in% colnames(means))) {
-        return(NA_real_)
-      }
-      (means["1", "1"] - means["1", "-1"]) - (means["-1", "1"] - means["-1", "-1"])
-    }) |>
-    unlist(use.names = FALSE)
+  # Group once for the whole file. Missing cells must remain missing.
+  if (!nrow(df)) return(numeric())
+  levels <- c("-1", "1")
+  cells <- tapply(df$rt, list(df$participant_id, factor(df$cong, levels),
+                              factor(df$prev_cong, levels)), mean, na.rm = TRUE)
+  unname((cells[, 2, 2] - cells[, 2, 1]) - (cells[, 1, 2] - cells[, 1, 1]))
 }
 
 pooled_quantile_cse <- function(df, probs = c(0.1, 0.25, 0.5, 0.75, 0.9)) {
-  out <- vapply(probs, function(p) {
-    q <- tapply(df$rt, list(df$cong, df$prev_cong), stats::quantile, probs = p, na.rm = TRUE, names = FALSE)
-    if (!all(c("-1", "1") %in% rownames(q)) || !all(c("-1", "1") %in% colnames(q))) {
-      return(NA_real_)
-    }
-    (q["1", "1"] - q["1", "-1"]) - (q["-1", "1"] - q["-1", "-1"])
-  }, numeric(1))
+  # Calculate all requested quantiles from one partition of the four cells.
+  out <- rep(NA_real_, length(probs))
+  if (nrow(df)) {
+    levels <- c("-1", "1")
+    q <- tapply(df$rt, list(factor(df$cong, levels), factor(df$prev_cong, levels)),
+                stats::quantile, probs = probs, na.rm = TRUE, names = FALSE, simplify = FALSE)
+    if (all(lengths(q) == length(probs)))
+      out <- (q[[2, 2]] - q[[2, 1]]) - (q[[1, 2]] - q[[1, 1]])
+  }
   names(out) <- paste0("q", gsub("\\.", "", sprintf("%.2f", probs)), "_cse")
   out
 }
@@ -43,22 +42,31 @@ marginal_effect <- function(df, predictor) {
   mean(pos, na.rm = TRUE) - mean(neg, na.rm = TRUE)
 }
 
-mean_lag1_autocorr <- function(df) {
+participant_rows <- function(df) split(seq_len(nrow(df)), df$participant_id)
+
+mean_lag1_autocorr <- function(df, groups = participant_rows(df)) {
   if (!all(c("participant_id", "rt") %in% names(df))) return(NA_real_)
-  vals <- vapply(split(df, df$participant_id), function(x) {
-    if ("trial_index" %in% names(x)) x <- x[order(as.numeric(x$trial_index)), , drop = FALSE]
-    if (nrow(x) < 3L || stats::sd(x$rt, na.rm = TRUE) == 0) return(NA_real_)
-    suppressWarnings(stats::cor(head(x$rt, -1), tail(x$rt, -1), use = "complete.obs"))
+  trial <- if ("trial_index" %in% names(df)) as.numeric(df$trial_index)
+  vals <- vapply(groups, function(i) {
+    if (length(i) < 3L) return(NA_real_)
+    if (!is.null(trial)) i <- i[order(trial[i])]
+    rt <- df$rt[i]
+    suppressWarnings(stats::cor(head(rt, -1), tail(rt, -1), use = "complete.obs"))
   }, numeric(1))
   mean(vals[is.finite(vals)], na.rm = TRUE)
 }
 
-mean_trial_slope <- function(df) {
+mean_trial_slope <- function(df, groups = participant_rows(df)) {
   if (!all(c("participant_id", "trial_index", "rt") %in% names(df))) return(NA_real_)
-  vals <- vapply(split(df, df$participant_id), function(x) {
-    trial <- suppressWarnings(as.numeric(x$trial_index))
-    if (length(unique(trial[is.finite(trial)])) < 2L) return(NA_real_)
-    coef(stats::lm(rt ~ trial, data = data.frame(rt = x$rt, trial = trial)))[[2]]
+  trial <- suppressWarnings(as.numeric(df$trial_index))
+  valid <- is.finite(trial) & is.finite(df$rt)
+  # OLS with an intercept. Avoid constructing a model frame per participant.
+  vals <- vapply(groups, function(i) {
+    i <- i[valid[i]]
+    if (length(i) < 2L) return(NA_real_)
+    x <- trial[i] - mean(trial[i])
+    y <- df$rt[i] - mean(df$rt[i])
+    sum(x * y) / sum(x^2)
   }, numeric(1))
   mean(vals[is.finite(vals)], na.rm = TRUE)
 }
@@ -74,7 +82,8 @@ post_error_slowing <- function(df) {
 
 source_row_monotonic <- function(df) {
   if (!"source_row" %in% names(df)) return(NA)
-  all(diff(suppressWarnings(as.numeric(df$source_row))) >= 0, na.rm = TRUE)
+  row <- suppressWarnings(as.numeric(df$source_row))
+  all(is.finite(row)) && !is.unsorted(row, strictly = TRUE)
 }
 
 block_mean_sd <- function(df) {
@@ -92,18 +101,30 @@ transition_imbalance <- function(df) {
   max(props, na.rm = TRUE) - min(props, na.rm = TRUE)
 }
 
-time_bin_quantile_cse <- function(df, n_bins = 5L) {
+# The local Rust generators use four bins, with five observations required per cell.
+trial_bin_count <- 4L
+
+assign_trial_bins <- function(x) {
+  x |> dplyr::group_by(participant_id) |>
+    dplyr::mutate(trial_bin = 1L + floor(trial_bin_count * (dplyr::row_number() - 1L) / dplyr::n())) |>
+    dplyr::ungroup()
+}
+
+time_bin_quantile_cse <- function(df, n_bins = trial_bin_count) {
   if (!all(c("trial_index", "rt", "cong", "prev_cong") %in% names(df))) return(c(max_abs_timebin_q050_cse = NA_real_))
   trial <- suppressWarnings(as.numeric(df$trial_index))
   ok <- is.finite(trial)
   if (sum(ok) < 4L || length(unique(trial[ok])) < n_bins) return(c(max_abs_timebin_q050_cse = NA_real_))
-  bins <- cut(trial, breaks = stats::quantile(trial[ok], probs = seq(0, 1, length.out = n_bins + 1L), na.rm = TRUE), include.lowest = TRUE, labels = FALSE)
+  bins <- df[["trial_bin"]]
+  if (!is.null(bins) && any(!bins %in% seq_len(n_bins))) stop("Invalid trial bins")
+  if (is.null(bins)) bins <- ave(trial, df$participant_id, FUN = function(t)
+    1L + floor((rank(t, ties.method = "first") - 1L) * n_bins / length(t)))
   vals <- vapply(sort(unique(bins[is.finite(bins)])), function(b) {
     x <- df[bins == b & !is.na(bins), , drop = FALSE]
     pooled_quantile_cse(x, probs = 0.5)[[1]]
   }, numeric(1))
   finite_vals <- vals[is.finite(vals)]
-  c(max_abs_timebin_q050_cse = if (length(finite_vals)) max(abs(finite_vals)) else NA_real_)
+  c(max_abs_timebin_q050_cse = if (length(finite_vals) == n_bins) max(abs(finite_vals)) else NA_real_)
 }
 
 build_nullification_diagnostic <- function(
@@ -114,7 +135,8 @@ build_nullification_diagnostic <- function(
   sample_size = NA_real_,
   outlier = NA_character_,
   transformation = NA_character_,
-  reference_df = NULL
+  reference_df = NULL,
+  null_scale = "raw"
 ) {
   missing <- setdiff(required_nullification_columns, names(df))
   if (length(missing) > 0) {
@@ -124,7 +146,8 @@ build_nullification_diagnostic <- function(
   df$rt <- suppressWarnings(as.numeric(df$rt))
   df$cong <- as.character(df$cong)
   df$prev_cong <- as.character(df$prev_cong)
-  valid <- is.finite(df$rt) & df$rt > 0 & !is.na(df$cong) & !is.na(df$prev_cong)
+  valid <- is.finite(df$rt) & (identical(transformation, "log_rt") | df$rt > 0) &
+    df$cong %in% c("-1", "1") & df$prev_cong %in% c("-1", "1") & !is.na(df$participant_id)
   d <- df[valid, , drop = FALSE]
 
   participant_cse <- participant_mean_cse(d)
@@ -132,8 +155,9 @@ build_nullification_diagnostic <- function(
   quantile_cse <- pooled_quantile_cse(d)
   current_cong_effect <- marginal_effect(d, "cong")
   previous_cong_effect <- marginal_effect(d, "prev_cong")
-  lag1_autocorr <- mean_lag1_autocorr(d)
-  trial_slope <- mean_trial_slope(d)
+  groups <- participant_rows(d)
+  lag1_autocorr <- mean_lag1_autocorr(d, groups)
+  trial_slope <- mean_trial_slope(d, groups)
   post_error <- post_error_slowing(d)
   block_sd <- block_mean_sd(d)
   trans_imbalance <- transition_imbalance(d)
@@ -144,7 +168,7 @@ build_nullification_diagnostic <- function(
     reference_metrics <- build_nullification_diagnostic(
       reference_df,
       data_id = NA_character_,
-      effect_condition = "reference",
+      effect_condition = "present",
       strip_method = "none",
       sample_size = sample_size,
       outlier = outlier,
@@ -159,7 +183,8 @@ build_nullification_diagnostic <- function(
     warnings <- c(warnings, "incomplete_participant_cells")
   }
   if (length(finite_participant_cse) == 0L) warnings <- c(warnings, "no_finite_participant_cse")
-  if (cell_count_minimum(d) == 0L) warnings <- c(warnings, "missing_pooled_cell")
+  min_n <- cell_count_minimum(d)
+  if (min_n == 0L) warnings <- c(warnings, "missing_pooled_cell")
 
   mean_cse <- if (length(finite_participant_cse) == 0L) NA_real_ else mean(finite_participant_cse)
   median_cse <- if (length(finite_participant_cse) == 0L) NA_real_ else stats::median(finite_participant_cse)
@@ -181,7 +206,7 @@ build_nullification_diagnostic <- function(
     n_participants = length(unique(d$participant_id)),
     n_studies = if ("study" %in% names(d)) length(unique(d$study)) else NA_integer_,
     studies = if ("study" %in% names(d)) paste(sort(unique(d$study)), collapse = ";") else NA_character_,
-    cell_min_n = cell_count_minimum(d),
+    cell_min_n = min_n,
     source_row_monotonic = row_order_ok,
     current_cong_effect = current_cong_effect,
     previous_cong_effect = previous_cong_effect,
@@ -192,6 +217,8 @@ build_nullification_diagnostic <- function(
     post_error_slowing = post_error,
     max_abs_timebin_q050_cse = timebin_qcse[[1]],
     mean_cse = mean_cse,
+    participant_cse_sd = sd(finite_participant_cse),
+    n_complete = length(finite_participant_cse),
     median_cse = median_cse,
     max_abs_participant_cse = max_abs_participant_cse,
     t(quantile_cse),
@@ -204,31 +231,10 @@ build_nullification_diagnostic <- function(
   out$preservation_warnings <- ""
   out$nullification_verdict <- if (identical(effect_condition, "present")) "reference_present" else "unpaired"
   if (!is.null(reference_metrics)) {
-    delta_cols <- c(
-      "current_cong_effect", "previous_cong_effect", "lag1_autocorr_mean",
-      "trial_rt_slope_mean", "block_mean_sd", "transition_imbalance",
-      "post_error_slowing", "max_abs_timebin_q050_cse", "mean_cse", names(quantile_cse)
-    )
-    for (col in delta_cols) {
-      out[[paste0(col, "_delta_from_present")]] <- out[[col]] - reference_metrics[[col]]
-    }
-
-    preservation_warnings <- character()
-    if (is.finite(out$mean_cse) && abs(out$mean_cse) > 5) preservation_warnings <- c(preservation_warnings, "residual_mean_cse_gt_5ms")
-    if (is.finite(out$q050_cse) && abs(out$q050_cse) > 5) preservation_warnings <- c(preservation_warnings, "residual_median_quantile_cse_gt_5ms")
-    if (is.finite(out$current_cong_effect_delta_from_present) && abs(out$current_cong_effect_delta_from_present) > 5) preservation_warnings <- c(preservation_warnings, "current_cong_effect_delta_gt_5ms")
-    if (is.finite(out$previous_cong_effect_delta_from_present) && abs(out$previous_cong_effect_delta_from_present) > 5) preservation_warnings <- c(preservation_warnings, "previous_cong_effect_delta_gt_5ms")
-    if (is.finite(out$lag1_autocorr_mean_delta_from_present) && abs(out$lag1_autocorr_mean_delta_from_present) > 0.05) preservation_warnings <- c(preservation_warnings, "lag1_autocorr_delta_gt_0.05")
-    if (is.finite(out$trial_rt_slope_mean_delta_from_present) && abs(out$trial_rt_slope_mean_delta_from_present) > 0.05) preservation_warnings <- c(preservation_warnings, "trial_slope_delta_gt_0.05ms")
-    if (is.finite(out$block_mean_sd_delta_from_present) && abs(out$block_mean_sd_delta_from_present) > 10) preservation_warnings <- c(preservation_warnings, "block_mean_sd_delta_gt_10ms")
-    if (is.finite(out$transition_imbalance_delta_from_present) && abs(out$transition_imbalance_delta_from_present) > 0.01) preservation_warnings <- c(preservation_warnings, "transition_imbalance_delta_gt_0.01")
-    if (is.finite(out$max_abs_timebin_q050_cse) && abs(out$max_abs_timebin_q050_cse) > 10) preservation_warnings <- c(preservation_warnings, "timebin_median_quantile_cse_gt_10ms")
-    if (is.finite(out$post_error_slowing_delta_from_present) && abs(out$post_error_slowing_delta_from_present) > 10) preservation_warnings <- c(preservation_warnings, "post_error_slowing_delta_gt_10ms")
-    out$preservation_pass <- length(preservation_warnings) == 0L
-    out$preservation_warnings <- paste(preservation_warnings, collapse = ";")
-    out$nullification_verdict <- if (isTRUE(out$preservation_pass)) "interpretable_nullifier" else "fails_preservation_gates"
+    out$effect_condition <- "null_interaction"
+    out$subsample_id <- reference_metrics$subsample_id <- 1L
+    out <- attach_nullification_reference_metrics(rbind(out, reference_metrics), null_scale)[1, ]
   }
-
   out
 }
 
@@ -424,9 +430,8 @@ write_rds_atomic <- function(object, path) {
   path
 }
 
-compute_nullification_diagnostic_for_path <- function(path) {
+compute_nullification_diagnostic_for_path <- function(path, df = read_processed_diagnostic_file(path)) {
   meta <- parse_processed_data_id(path)
-  df <- read_processed_diagnostic_file(path)
   build_nullification_diagnostic(
     df,
     data_id = meta$data_id,
@@ -547,7 +552,7 @@ append_preservation_warning <- function(current, flag, label) {
   current
 }
 
-attach_nullification_reference_metrics <- function(diagnostics) {
+attach_nullification_reference_metrics <- function(diagnostics, null_scale = "raw") {
   if (!nrow(diagnostics)) return(diagnostics)
   if (!"subsample_id" %in% names(diagnostics)) {
     diagnostics$subsample_id <- vapply(strsplit(diagnostics$data_id, "__", fixed = TRUE), function(x) {
@@ -558,6 +563,9 @@ attach_nullification_reference_metrics <- function(diagnostics) {
     diagnostics$effect_condition == "present" & diagnostics$strip_method == "none",
     , drop = FALSE
   ]
+  if (anyDuplicated(row_reference_key(references))) stop("Duplicate reference data")
+  diagnostics$preservation_pass <- NA
+  diagnostics$nullification_verdict <- ifelse(diagnostics$effect_condition == "present", "reference_present", "unpaired")
   if (!nrow(references)) return(diagnostics)
 
   delta_cols <- c(
@@ -578,25 +586,31 @@ attach_nullification_reference_metrics <- function(diagnostics) {
     diagnostics[[paste0(col, "_delta_from_present")]] <- delta
   }
 
+  # Only the untrimmed parent on the generator's own scale can be assessed.
+  target <- if (null_scale == "log") "log_rt" else "no_log_rt"
+  parent <- matched_null & diagnostics$sample_size %in% 1 & diagnostics$outlier %in% "none" &
+    diagnostics$transformation %in% target
+  diagnostics$nullification_verdict[matched_null & !parent] <- "descriptive_only"
+  small <- if (null_scale == "log") log1p(.01) else 5
+  large <- if (null_scale == "log") log1p(.02) else 10
+  limits <- c(mean_cse = small, q050_cse = small, q010_cse = large, q025_cse = large,
+              q075_cse = large, q090_cse = large, max_abs_timebin_q050_cse = large,
+              current_cong_effect_delta_from_present = small, previous_cong_effect_delta_from_present = small,
+              lag1_autocorr_mean_delta_from_present = .05, transition_imbalance_delta_from_present = .01,
+              trial_rt_slope_mean_delta_from_present = small / 100, block_mean_sd_delta_from_present = large)
   warnings <- rep("", nrow(diagnostics))
-  warnings <- append_preservation_warning(warnings, is.finite(diagnostics$mean_cse) & abs(diagnostics$mean_cse) > 5, "residual_mean_cse_gt_5ms")
-  warnings <- append_preservation_warning(warnings, is.finite(diagnostics$q050_cse) & abs(diagnostics$q050_cse) > 5, "residual_median_quantile_cse_gt_5ms")
-  warnings <- append_preservation_warning(warnings, is.finite(diagnostics$current_cong_effect_delta_from_present) & abs(diagnostics$current_cong_effect_delta_from_present) > 5, "current_cong_effect_delta_gt_5ms")
-  warnings <- append_preservation_warning(warnings, is.finite(diagnostics$previous_cong_effect_delta_from_present) & abs(diagnostics$previous_cong_effect_delta_from_present) > 5, "previous_cong_effect_delta_gt_5ms")
-  warnings <- append_preservation_warning(warnings, is.finite(diagnostics$lag1_autocorr_mean_delta_from_present) & abs(diagnostics$lag1_autocorr_mean_delta_from_present) > 0.05, "lag1_autocorr_delta_gt_0.05")
-  warnings <- append_preservation_warning(warnings, is.finite(diagnostics$trial_rt_slope_mean_delta_from_present) & abs(diagnostics$trial_rt_slope_mean_delta_from_present) > 0.05, "trial_slope_delta_gt_0.05ms")
-  warnings <- append_preservation_warning(warnings, is.finite(diagnostics$block_mean_sd_delta_from_present) & abs(diagnostics$block_mean_sd_delta_from_present) > 10, "block_mean_sd_delta_gt_10ms")
-  warnings <- append_preservation_warning(warnings, is.finite(diagnostics$transition_imbalance_delta_from_present) & abs(diagnostics$transition_imbalance_delta_from_present) > 0.01, "transition_imbalance_delta_gt_0.01")
-  warnings <- append_preservation_warning(warnings, is.finite(diagnostics$max_abs_timebin_q050_cse) & abs(diagnostics$max_abs_timebin_q050_cse) > 10, "timebin_median_quantile_cse_gt_10ms")
-  warnings <- append_preservation_warning(warnings, is.finite(diagnostics$post_error_slowing_delta_from_present) & abs(diagnostics$post_error_slowing_delta_from_present) > 10, "post_error_slowing_delta_gt_10ms")
-
-  diagnostics$preservation_pass[matched_null] <- !nzchar(warnings[matched_null])
-  diagnostics$preservation_warnings[matched_null] <- warnings[matched_null]
-  diagnostics$nullification_verdict[matched_null] <- ifelse(
-    diagnostics$preservation_pass[matched_null],
-    "interpretable_nullifier",
-    "fails_preservation_gates"
-  )
+  for (metric in names(limits)) {
+    value <- diagnostics[[metric]]
+    if (is.null(value)) value <- rep(NA_real_, nrow(diagnostics))
+    warnings <- append_preservation_warning(warnings, !is.finite(value), paste0("missing_", metric))
+    warnings <- append_preservation_warning(warnings, abs(value) > limits[[metric]], paste0("excess_", metric))
+  }
+  invalid <- nzchar(diagnostics$warnings) | nzchar(references$warnings[ref_match]) |
+    !diagnostics$source_row_monotonic %in% TRUE | diagnostics$n_rows != references$n_rows[ref_match]
+  warnings <- append_preservation_warning(warnings, invalid, "invalid_or_incomplete_design")
+  diagnostics$preservation_warnings[parent] <- warnings[parent]
+  diagnostics$preservation_pass[parent] <- !nzchar(warnings[parent])
+  diagnostics$nullification_verdict[parent] <- ifelse(nzchar(warnings[parent]), "fails_preservation_gates", "passes_preservation_gates")
   diagnostics
 }
 

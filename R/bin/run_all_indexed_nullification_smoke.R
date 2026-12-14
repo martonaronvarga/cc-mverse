@@ -5,6 +5,7 @@ suppressPackageStartupMessages({
   library(dplyr)
 })
 
+source("R/functions/logging.R")
 source("R/functions/nullification_diagnostics.R")
 
 input <- "R/all_indexed.csv"
@@ -33,7 +34,7 @@ readr::write_csv(subset, subset_csv)
 cat("Wrote smoke subset: ", nrow(subset), " rows\n", sep = "")
 
 args <- c(
-  "run", "--manifest-path", "R/rust/Cargo.toml", "--bin", "process", "--",
+  "run", "--locked", "--manifest-path", "R/rust/Cargo.toml", "--bin", "process", "--",
   "--input", subset_csv,
   "--output-dir", out_dir,
   "--sample-sizes", "1.0",

@@ -9,8 +9,8 @@
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use multiverse_analysis::{
-    BranchConfig, BranchPipeline, EffectCondition, OutlierMethod, ProcessingResult, StripMethod,
-    Transformation,
+    BranchConfig, BranchPipeline, EffectCondition, OutlierFilter, OutlierMethod, ProcessingResult,
+    StripMethod, Transformation,
 };
 use polars::prelude::*;
 use polars::prelude::{CsvReadOptions, NullValues};
@@ -18,10 +18,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tracing_subscriber::EnvFilter;
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Parser)]
 #[command(
@@ -31,6 +28,11 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
                   The pipeline is effect/nullification -> sample -> outlier -> transformation."
 )]
 struct Args {
+    #[arg(long, default_value="raw",value_parser=["raw","log"])]
+    null_scale: String,
+    /// Expected data IDs, one per line.
+    #[arg(long)]
+    design_manifest: Option<PathBuf>,
     /// Input CSV file path
     #[arg(short, long, value_name = "FILE")]
     input: PathBuf,
@@ -171,7 +173,15 @@ fn main() -> Result<()> {
     let outlier_methods = parse_outlier_methods(&args.outliers)?;
     let effect_conditions = parse_effect_conditions(&args.effect_conditions)?;
     let strip_methods = parse_strip_methods(&args.strip_methods)?;
-    let subsample_map = parse_subsamples_per_size(&args.subsamples_per_size, &sample_sizes);
+    let subsample_map = parse_subsamples_per_size(&args.subsamples_per_size, &sample_sizes)?;
+    anyhow::ensure!(
+        !transformations.is_empty()
+            && !outlier_methods.is_empty()
+            && !effect_conditions.is_empty()
+            && (!effect_conditions.contains(&EffectCondition::NullInteraction)
+                || !strip_methods.is_empty()),
+        "Empty processing axis"
+    );
 
     let base_tasks = generate_base_tasks(&sample_sizes, &subsample_map);
     if let Some(path) = &args.write_task_manifest {
@@ -226,7 +236,10 @@ fn main() -> Result<()> {
 
     tracing::info!(path = ?args.input, "Loading input data");
     let file = std::fs::File::open(&args.input).context("Failed to open CSV file")?;
+    let mut schema = Schema::default();
+    schema.with_column("participant_id".into(), DataType::String);
     let df = CsvReadOptions::default()
+        .with_schema_overwrite(Some(std::sync::Arc::new(schema)))
         .with_has_header(true)
         .with_infer_schema_length(None)
         .map_parse_options(|opts| {
@@ -243,6 +256,13 @@ fn main() -> Result<()> {
 
     validate_dataframe(&df)?;
     let df = normalize_all(&df)?;
+    anyhow::ensure!(
+        df.column("participant_id")?
+            .str()?
+            .into_no_null_iter()
+            .all(|s| !s.trim().is_empty()),
+        "Blank participant_id"
+    );
     tracing::info!(
         rows = df.height(),
         cols = df.width(),
@@ -251,6 +271,30 @@ fn main() -> Result<()> {
 
     std::fs::create_dir_all(&args.output_dir).context("Failed to create output directory")?;
 
+    let roster = BranchPipeline::roster(&df)?;
+    let mut samples = Vec::new();
+    let sample_file = args
+        .task_id
+        .map_or("samples.csv".to_owned(), |id| format!("samples__{id}.csv"));
+    let mut csv = csv::Writer::from_path(args.output_dir.join(sample_file))?;
+    csv.write_record(["sample_size", "subsample_id", "participant_id"])?;
+    for task in &tasks_to_run {
+        let cfg = BranchConfig {
+            sample_size: task.sample_size,
+            subsample_id: task.subsample_id,
+            transformation: Transformation::NoLogRt,
+            outlier_method: OutlierMethod::None,
+            effect_condition: EffectCondition::Present,
+            strip_method: StripMethod::Shuffle,
+            global_seed: axes.seed,
+        };
+        let selected = BranchPipeline::new(cfg).sample_ids(&roster);
+        for pid in &selected {
+            csv.serialize((task.sample_size, task.subsample_id, pid))?;
+        }
+        samples.push(selected);
+    }
+    csv.flush()?;
     let mut all_results = Vec::new();
     for effect in &axes.effect_variants {
         let effect_start = std::time::Instant::now();
@@ -264,8 +308,18 @@ fn main() -> Result<()> {
             global_seed: axes.seed,
         };
 
-        let effect_df = BranchPipeline::new(effect_cfg)
-            .apply_effect_condition(df.clone())
+        let on_log = args.null_scale == "log"
+            && effect.condition == EffectCondition::NullInteraction
+            && effect.strip_method != StripMethod::Shuffle;
+        let mut parent = df.clone();
+        if on_log {
+            parent.replace(
+                "rt",
+                df.column("rt")?.f64()?.apply_values(f64::ln).into_series(),
+            )?;
+        }
+        let mut effect_df = BranchPipeline::new(effect_cfg)
+            .apply_effect_condition(parent)
             .with_context(|| {
                 format!(
                     "Failed to prepare effect {:?}/{:?} on full data",
@@ -273,6 +327,42 @@ fn main() -> Result<()> {
                 )
             })?;
 
+        if on_log {
+            effect_df.replace(
+                "rt",
+                effect_df
+                    .column("rt")?
+                    .f64()?
+                    .apply_values(f64::exp)
+                    .into_series(),
+            )?;
+        }
+        // Participant constants preserve every within-person raw contrast.
+        let ids = effect_df.column("participant_id")?.str()?;
+        let values = effect_df.column("rt")?.f64()?;
+        anyhow::ensure!(
+            values.null_count() == 0 && values.into_no_null_iter().all(f64::is_finite),
+            "Invalid generated RT"
+        );
+        if values.into_no_null_iter().any(|v| v <= 0.0) {
+            let mut shifts = HashMap::<_, f64>::new();
+            for (id, v) in ids.into_no_null_iter().zip(values.into_no_null_iter()) {
+                if v <= 0.0 {
+                    let shift = shifts.entry(id).or_default();
+                    *shift = shift.max(1.0 - v);
+                }
+            }
+            tracing::warn!(
+                participants = shifts.len(),
+                "Shifted nonpositive participant minima to 1 ms"
+            );
+            let adjusted: Vec<_> = ids
+                .into_no_null_iter()
+                .zip(values.into_no_null_iter())
+                .map(|(id, v)| v + shifts.get(id).copied().unwrap_or_default())
+                .collect();
+            effect_df.replace("rt", Series::new("rt".into(), adjusted))?;
+        }
         tracing::info!(
             effect_condition = %effect.condition,
             strip_method = %effect.strip_method,
@@ -281,10 +371,10 @@ fn main() -> Result<()> {
             "Prepared full-population effect variant"
         );
 
-        for task in &tasks_to_run {
+        for (task, selected) in tasks_to_run.iter().zip(&samples) {
             let results = process_base_task(
                 &branch_pool,
-                &effect_df,
+                &BranchPipeline::select_ids(&effect_df, selected)?,
                 df.height(),
                 *task,
                 *effect,
@@ -296,6 +386,17 @@ fn main() -> Result<()> {
         }
     }
 
+    if let Some(path) = args.design_manifest {
+        let expected = std::fs::read_to_string(path)?;
+        let mut ids: Vec<_> = expected.lines().collect();
+        ids.sort_unstable();
+        let mut actual: Vec<_> = all_results.iter().map(|r| r.data_id.as_str()).collect();
+        actual.sort_unstable();
+        anyhow::ensure!(
+            actual == ids && ids.windows(2).all(|p| p[0] != p[1]),
+            "Design manifest mismatch"
+        );
+    }
     if args.save_metadata {
         let metadata_path = match args.task_id {
             Some(task_id) => args
@@ -333,19 +434,7 @@ fn process_base_task(
         "Starting sampled effect task"
     );
 
-    let sample_cfg = BranchConfig {
-        sample_size: task.sample_size,
-        subsample_id: task.subsample_id,
-        transformation: Transformation::NoLogRt,
-        outlier_method: OutlierMethod::None,
-        effect_condition: effect.condition,
-        strip_method: effect.strip_method,
-        global_seed: axes.seed,
-    };
-    let sampled_df = BranchPipeline::new(sample_cfg)
-        .sample_data(effect_df)
-        .with_context(|| format!("Failed to sample base task {}", task.task_id))?;
-
+    let sampled_df = effect_df;
     tracing::info!(
         task_id = task.task_id,
         rows = sampled_df.height(),
@@ -353,12 +442,13 @@ fn process_base_task(
         "Sampled effect task"
     );
 
+    let filters = OutlierFilter::new(sampled_df);
     let per_outlier: Vec<Result<Vec<ProcessingResult>>> = pool.install(|| {
         axes.outlier_methods
             .par_iter()
             .map(|outlier| {
                 process_outlier_variant(
-                    sampled_df.clone(),
+                    &filters,
                     full_n_rows,
                     task,
                     effect,
@@ -391,7 +481,7 @@ fn process_base_task(
 
 #[allow(clippy::too_many_arguments)]
 fn process_outlier_variant(
-    effect_df: DataFrame,
+    filters: &OutlierFilter<'_>,
     full_n_rows: usize,
     task: BaseTask,
     effect: EffectVariant,
@@ -402,25 +492,13 @@ fn process_outlier_variant(
     skip_existing: bool,
 ) -> Result<Vec<ProcessingResult>> {
     let outlier_start = std::time::Instant::now();
-    let outlier_cfg = BranchConfig {
-        sample_size: task.sample_size,
-        subsample_id: task.subsample_id,
-        transformation: Transformation::NoLogRt,
-        outlier_method,
-        effect_condition: effect.condition,
-        strip_method: effect.strip_method,
-        global_seed: seed,
-    };
-
-    let filtered_df = BranchPipeline::new(outlier_cfg)
-        .filter_outliers(effect_df)
-        .with_context(|| {
-            format!(
-                "Failed outlier filter {} for task {}",
-                outlier_method.as_string(),
-                task.task_id
-            )
-        })?;
+    let filtered_df = filters.filter(outlier_method).with_context(|| {
+        format!(
+            "Failed outlier filter {} for task {}",
+            outlier_method.as_string(),
+            task.task_id
+        )
+    })?;
 
     let mut results = Vec::with_capacity(transformations.len());
     for &transformation in transformations {
@@ -449,11 +527,6 @@ fn process_outlier_variant(
             .with_context(|| format!("Failed transformation {} for {}", transformation, data_id))?;
 
         let n_rows_output = transformed_df.height();
-        if n_rows_output == 0 {
-            tracing::warn!(data_id = %data_id, "Skipping empty output");
-            continue;
-        }
-
         write_parquet_atomic(transformed_df, &path)
             .with_context(|| format!("Failed to write {}", path.display()))?;
 
@@ -504,35 +577,13 @@ fn write_parquet_atomic(mut df: DataFrame, path: &Path) -> Result<()> {
             .with_context(|| format!("Failed to create output dir {}", parent.display()))?;
     }
 
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| anyhow!("Invalid output path: {}", path.display()))?;
-    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{}.{}.{}.tmp", file_name, std::process::id(), counter);
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let tmp_file = std::fs::File::create(&tmp_path)
-        .with_context(|| format!("Failed to create temp file: {}", tmp_path.display()))?;
-
-    let write_result = ParquetWriter::new(tmp_file)
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    ParquetWriter::new(tmp.as_file_mut())
         .with_compression(ParquetCompression::Snappy)
         .with_row_group_size(Some(64 * 1024))
-        .finish(&mut df)
-        .with_context(|| format!("Failed to write parquet: {}", tmp_path.display()));
-
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    std::fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "Failed to rename {} -> {}",
-            tmp_path.display(),
-            path.display()
-        )
-    })?;
+        .finish(&mut df)?;
+    tmp.persist(path)
+        .with_context(|| format!("Failed to publish {}", path.display()))?;
     Ok(())
 }
 
@@ -593,25 +644,38 @@ fn write_task_manifest(path: &Path, tasks: &[BaseTask]) -> Result<()> {
 }
 
 /// Parse "0.1:5,0.2:5,...,1.0:1" into sample_size -> n_subsamples.
-fn parse_subsamples_per_size(spec: &Option<String>, sample_sizes: &[f64]) -> HashMap<u64, u32> {
+fn parse_subsamples_per_size(
+    spec: &Option<String>,
+    sample_sizes: &[f64],
+) -> Result<HashMap<u64, u32>> {
     let mut map = HashMap::new();
-
     if let Some(s) = spec {
         for pair in s.split(',') {
-            let parts: Vec<&str> = pair.trim().split(':').collect();
-            if parts.len() == 2 {
-                if let (Ok(frac), Ok(n)) = (parts[0].parse::<f64>(), parts[1].parse::<u32>()) {
-                    map.insert(frac.to_bits(), n);
-                }
-            }
+            let (frac, count) = pair
+                .trim()
+                .split_once(':')
+                .context("Expected fraction:count")?;
+            let frac: f64 = frac.parse()?;
+            let count: u32 = count.parse()?;
+            anyhow::ensure!(
+                sample_sizes.contains(&frac) && count > 0 && (frac != 1.0 || count == 1),
+                "Invalid draw count for {frac}"
+            );
+            anyhow::ensure!(
+                map.insert(frac.to_bits(), count).is_none(),
+                "Duplicate draw count"
+            );
         }
     }
-
-    for &ss in sample_sizes {
-        map.entry(ss.to_bits()).or_insert(1);
+    for &fraction in sample_sizes {
+        anyhow::ensure!(
+            fraction > 0.0 && fraction <= 1.0,
+            "Fractions must be in (0,1]"
+        );
+        map.entry(fraction.to_bits()).or_insert(1);
     }
-
-    map
+    anyhow::ensure!(map.len() == sample_sizes.len(), "Duplicate sample sizes");
+    Ok(map)
 }
 
 fn validate_dataframe(df: &DataFrame) -> Result<()> {
@@ -658,15 +722,12 @@ fn validate_dataframe(df: &DataFrame) -> Result<()> {
     }
 
     if missing_rt > 0 || nonpositive_rt > 0 {
-        tracing::warn!(missing_rt, nonpositive_rt, "Input RT contains invalid rows");
+        return Err(anyhow!("Invalid raw RT"));
     }
-    if df.column("prev_cong")?.null_count() > 0 {
-        tracing::warn!(
-            missing_prev_cong = df.column("prev_cong")?.null_count(),
-            "Input contains first-trial or missing previous-congruency rows"
-        );
+    for name in ["cong", "prev_cong"] {
+        anyhow::ensure!(df.column(name)?.null_count() == 0, "Missing {}", name);
     }
-
+    anyhow::ensure!(df.height() > 0, "Empty input");
     tracing::info!(
         rows = df.height(),
         cols = df.width(),
@@ -748,6 +809,15 @@ fn normalize_all(df: &DataFrame) -> Result<DataFrame> {
             out.with_column(casted)?;
         }
     }
+    for name in ["cong", "prev_cong"] {
+        let labels: Vec<_> = out
+            .column(name)?
+            .str()?
+            .into_no_null_iter()
+            .map(|s| if s.starts_with('-') { "-1" } else { "1" })
+            .collect();
+        out.replace(name, Series::new(name.into(), labels))?;
+    }
     Ok(out)
 }
 
@@ -758,7 +828,8 @@ mod cli_tests {
     #[test]
     fn test_base_task_count() {
         let sample_sizes = vec![0.1, 1.0];
-        let subsample_map = parse_subsamples_per_size(&Some("0.1:5,1.0:1".into()), &sample_sizes);
+        let subsample_map =
+            parse_subsamples_per_size(&Some("0.1:5,1.0:1".into()), &sample_sizes).unwrap();
         let tasks = generate_base_tasks(&sample_sizes, &subsample_map);
         assert_eq!(tasks.len(), 6);
         assert_eq!(tasks[0].task_id, 0);

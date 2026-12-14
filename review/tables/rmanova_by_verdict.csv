@@ -1,0 +1,17 @@
+strip_method,transformation,nullification_verdict,significant,usable,rate
+"additive_qmap","log_rt","interpretable_nullifier",3685,11010,0.334695731153497
+"additive_qmap","no_log_rt","fails_preservation_gates",258,1827,0.141215106732348
+"additive_qmap","no_log_rt","interpretable_nullifier",1940,9183,0.211259936839813
+"additive_qmap_trial_bin","log_rt","interpretable_nullifier",2602,11010,0.236330608537693
+"additive_qmap_trial_bin","no_log_rt","fails_preservation_gates",168,2185,0.0768878718535469
+"additive_qmap_trial_bin","no_log_rt","interpretable_nullifier",1073,8825,0.121586402266289
+"local_mean_residual","log_rt","interpretable_nullifier",296,11010,0.0268846503178928
+"local_mean_residual","no_log_rt","fails_preservation_gates",129,2112,0.0610795454545455
+"local_mean_residual","no_log_rt","interpretable_nullifier",125,8898,0.0140481006967858
+"local_median_residual","log_rt","interpretable_nullifier",1607,11010,0.145958219800182
+"local_median_residual","no_log_rt","fails_preservation_gates",144,1845,0.0780487804878049
+"local_median_residual","no_log_rt","interpretable_nullifier",780,9165,0.0851063829787234
+"none","log_rt","reference_present",11010,11010,1
+"none","no_log_rt","reference_present",11010,11010,1
+"shuffle","log_rt","fails_preservation_gates",243,11010,0.0220708446866485
+"shuffle","no_log_rt","fails_preservation_gates",217,11010,0.0197093551316985

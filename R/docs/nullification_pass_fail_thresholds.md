@@ -1,53 +1,18 @@
-# Nullification Pass/Fail Thresholds
+# Generator checks
 
-This note defines the current gate for interpreting empirical nullification as a credible `CSE = 0` counterfactual for primary FPR tables.
+A preservation verdict applies only to the whole selected parent population, before trimming, on the declared generation scale. Fractional draws and transformed or trimmed children are descriptive. A missing reference leaves a branch unpaired. Missing required measurements, incomplete cells, invalid rows and order violations preclude passing. The thresholds are exploratory tolerances. They do not prove a generator has exactly zero interaction. No fitted branches are selected by their verdict.
 
-## Scope
+| Required absolute quantity | Raw RT | Natural log RT |
+| --- | ---: | ---: |
+| Mean participant contrast and pooled median quantile contrast | 5 ms | log(1.01) |
+| Change in either marginal effect | 5 ms | log(1.01) |
+| Pooled 10th, 25th, 75th and 90th percentile contrasts | 10 ms | log(1.02) |
+| Maximum absolute median contrast across four trial bins | 10 ms | log(1.02) |
+| Change in SD of block means | 10 ms | log(1.02) |
+| Change in mean trial slope | 0.05 ms per index | log(1.01) / 100 per index |
+| Change in lag-one autocorrelation | 0.05 | 0.05 |
+| Change in transition imbalance | 0.01 | 0.01 |
 
-The primary gate applies to raw-RT empirical nullification before participant subsampling, outlier filtering, transformation, and model fitting. It is designed for the central-location CSE estimand used by common rmANOVA/LM/LMM analyses.
+The log margins correspond to 1% and 2% ratios, using 500 ms as a reference for comparison with the raw tolerances. Trial bins use within-participant rank before trimming. Pooled quantiles describe the mixture of trials. The table excludes participant contrast SD and rank correlations. Inspect those separately in `study_variation.csv` even for methods that pass. Post-error slowing is outside the correct-after-correct cohort.
 
-A nullified branch can support primary `nullification-based FPR` only when its diagnostics row has:
-
-```text
-nullification_verdict == "interpretable_nullifier"
-preservation_pass == TRUE
-```
-
-Branches that fail the gate may still be reported as sensitivity or diagnostic nullification results, but they must not drive the primary FPR interpretation.
-
-## Current Thresholds
-
-The implemented thresholds live in `R/functions/nullification_diagnostics.R`.
-
-A paired nullification branch fails if any of the following are true:
-
-- absolute residual mean CSE is greater than 5 ms;
-- absolute residual median/`q050` quantile CSE is greater than 5 ms;
-- current-congruency marginal effect shifts by more than 5 ms from the matching `present` branch;
-- previous-congruency marginal effect shifts by more than 5 ms from the matching `present` branch;
-- mean lag-1 autocorrelation shifts by more than 0.05;
-- mean trial RT slope shifts by more than 0.05 ms/trial;
-- block mean spread shifts by more than 10 ms;
-- transition imbalance shifts by more than 0.01;
-- post-error slowing shifts by more than 10 ms;
-- max absolute time-bin median/`q050` CSE is greater than 10 ms.
-
-Warnings are stored in `preservation_warnings`; passing branches get an empty warning string.
-
-## Primary Candidate Status
-
-Current full-data no-transform/no-outlier diagnostics identify `local_median_residual` as the primary candidate nullifier:
-
-- `mean_cse = 0.83 ms`
-- `q050_cse = 0.5 ms`
-- `max_abs_timebin_q050_cse = 4.31 ms`
-- `preservation_pass = TRUE`
-- `nullification_verdict = interpretable_nullifier`
-
-This evidence supports using `local_median_residual` for primary nullification-based FPR under the central-location CSE estimand.
-
-## Limitations
-
-These thresholds are pragmatic audit thresholds, not universal cognitive-model claims. They do not prove all distributional CSE is absent. `additive_qmap`, `additive_qmap_trial_bin`, `local_mean_residual`, and `shuffle` remain sensitivity mechanisms unless they pass the same gate in the relevant full branch set.
-
-The final report should stratify or filter primary FPR tables by `nullification_verdict` and separately report failed/nullification-diagnostic branches.
+Generators operate before participant sampling. Quantile targets use a type-8 grid and an equal-weight isotonic projection before interpolation to prevent within-cell rank reversals. The trial-bin variant applies mapping in local bins with a stationary fallback. For raw adjustments that create nonpositive times, a participant-specific constant moves the minimum to 1 ms while preserving raw within-participant contrasts. The processor logs the number of such participants. Log-scale generation returns to ms before trimming. Shuffle preserves values within participant and current congruency while leaving source rows in place. Its multiset check uses untrimmed data.

@@ -1,62 +1,11 @@
-# Statistical Operating Characteristics Plan
+# Independent calibration
 
-This project estimates FPR and TPR for the CSE location interaction that common forced-choice RT analyses test. The goal is methodological: evaluate how transformations, outlier filters, sample fractions, and model specifications change the detection behavior of `cong:prev_cong` under known null and known alternative data.
+Use `./R/multiverse.sh calibration --replicates 2` to exercise the workflow. The production design in pipeline.yaml has two response scales, three interaction means, two participant interaction SDs, two serial correlations and 2,000 independent replicates per scenario. The resulting 48,000 datasets each supply four primary fits by default. Allow time for ML comparators and diagnostic fallback fits.
 
-## Implemented Smoke Simulator
+Trials follow a cyclic four-transition pattern with independent random starting phases and balanced ordered cells. The first trial has a predecessor in that cycle. Each participant has a random intercept and main slopes, a study offset, and an interaction deviation. Innovations have bounded support and follow an AR(1) recursion with variance-preserving scaling. The common linear trial trend has zero expected interaction over the phase randomization. The population interaction is the configured signed effect on raw RT or that effect divided by 500 on natural log RT. The simulation includes both signs and zero. It is a controlled benchmark and does not reproduce every empirical study.
 
-The first implementation slice is an isolated smoke simulator, not a replacement for the core pipeline.
+Each replicate receives a distinct deterministic seed. All methods share its trials. Calibration uses each response on its generating scale. The no-trimming, unmodified reference defines Type I error at zero and power at alternatives. Bias, root mean squared error (RMSE) and interval coverage use only usable primary fits on this reference. The fitted effect intervals have confidence level one minus the configured alpha. Rates include conditional and planned denominators, Monte Carlo standard errors and paired differences against the untrimmed participant contrast. The paired conditional difference requires both fits to be usable.
 
-Run from the repository root:
+The rejection figure uses all planned replicates in the denominator and marks alpha with a dashed line. The coverage figure uses usable fits and marks nominal coverage. Both show pointwise 95% Wilson intervals for the simulated proportions, even when the fitted effect intervals use a different confidence level. Missing coverage means no usable fits or no supported reference truth. At a 5% rate, 2,000 independent replicates yield a nominal standard error near 0.49 percentage points.
 
-```sh
-Rscript R/bin/location_smoke_simulation.R R/all_indexed.csv R/outputs/analysis flanker 3 8
-```
-
-Arguments:
-
-1. input CSV path;
-2. output directory;
-3. comma-separated study list;
-4. number of replicates;
-5. maximum participants per study;
-6. optional comma-separated log-scale alternative interaction sizes, e.g. `0.02,0.06`.
-
-Output:
-
-- `R/outputs/analysis/smoke_operating_characteristics.csv`
-
-Summarize the smoke output with conditional, unconditional, and failure-aware denominators:
-
-```sh
-Rscript R/bin/summarise_operating_characteristics.R R/outputs/analysis/smoke_operating_characteristics.csv R/outputs/analysis
-```
-
-Summary output:
-
-- `R/outputs/analysis/smoke_operating_characteristics_summary.csv`
-
-## Current Smoke Scope
-
-The smoke simulator:
-
-- uses canonical previous-trial fields from `R/functions/design_integrity.R`;
-- keeps the empirical participant/trial structure for selected studies;
-- filters missing/nonpositive RT rows for this smoke stage;
-- estimates a nuisance log-RT model with current congruency, previous congruency, trial trend, and participant fixed effects;
-- simulates `null_location` with zero log-scale `cong:prev_cong` interaction;
-- simulates `present_location` with one or more prespecified log-scale interactions;
-- runs two simple smoke analyses: participant fixed-effect trial-level LM and participant cell-mean t-tests on raw/log RT.
-
-This intentionally does not modify core config, targets, model specs, or result extraction.
-
-## Interpretation
-
-The smoke output is a gate, not the final operating-characteristics estimate. It verifies that known-ground-truth data can be generated and passed through simple CSE extractors with failures recorded. The current default smoke size is intentionally too small to estimate stable FPR/TPR.
-
-## Required Next Upgrades
-
-- Replace the smoke nuisance model with a documented generator family for full runs.
-- Add study-wise runs and compare RT scale behavior across studies.
-- Add the existing core model families only after extractor tests verify the intended `cong:prev_cong` term. The isolated helper/test pair `R/functions/cse_term_extraction.R` and `R/bin/test_cse_term_extraction.R` now defines the intended selection rule without changing core extraction code.
-- Add unconditional, conditional, and failure-aware denominators.
-- Add larger replicate counts only after smoke diagnostics pass.
+To study induced effects, add null_interaction and trimming methods to modes.calibration while retaining present and none. These choices invoke the same Rust engine within each replicate. Their detection rates and realized contrasts are descriptive because these operations can change the target. Do not assign new truth values to them without an independent derivation. The short pilot can verify wiring and failure accounting only.

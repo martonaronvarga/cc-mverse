@@ -1,3 +1,4 @@
+# Historical CSV compatibility. Use reporting.R for current detection rates.
 # R/functions/nullification_operating_characteristics.R
 # Build empirical nullification operating-characteristic tables.
 
@@ -22,7 +23,7 @@ join_nullification_diagnostics <- function(results_df, diagnostics_df) {
 
 build_nullification_operating_characteristics <- function(results_df, diagnostics_df, alpha = 0.05) {
   joined <- join_nullification_diagnostics(results_df, diagnostics_df)
-  prepared <- prepare_analysis_df(joined)
+  prepared <- prepare_analysis_df(joined, alpha = alpha)
   fpr_tables <- compute_fpr_tables(prepared, alpha = alpha)
   failure_aware <- compute_failure_aware_nullification_rates(prepared, alpha = alpha)
 

@@ -13,11 +13,13 @@ pub fn group_rt_multiset_by_pid_cong(df: &DataFrame) -> HashMap<(String, String)
             .map(|c| c.dtype() != &DataType::String)
             .unwrap_or(true)
         {
-            df = df
-                .lazy()
-                .with_columns([col(col_name).cast(DataType::String)])
-                .collect()
-                .expect("cast to String");
+            df.with_column(
+                df.column(col_name)
+                    .unwrap()
+                    .cast(&DataType::String)
+                    .unwrap(),
+            )
+            .unwrap();
         }
     }
     if df
@@ -25,11 +27,8 @@ pub fn group_rt_multiset_by_pid_cong(df: &DataFrame) -> HashMap<(String, String)
         .map(|c| c.dtype() != &DataType::Float64)
         .unwrap_or(true)
     {
-        df = df
-            .lazy()
-            .with_columns([col("rt").cast(DataType::Float64)])
-            .collect()
-            .expect("cast rt to Float64");
+        df.with_column(df.column("rt").unwrap().cast(&DataType::Float64).unwrap())
+            .unwrap();
     }
 
     let pid = df.column("participant_id").unwrap().str().unwrap();

@@ -1,279 +1,143 @@
-# R/models.R - Model fitting functions
+# The interaction coefficient with +/- 0.5 predictors is the signed
+# difference of differences, in the same units as the response.
+prepare_model_data <- function(data, transformation = "no_log_rt") {
+  validate_cse_branch_data(data, transformation = transformation,
+                           min_cell_n = 0L, already_transformed = TRUE)
+  x <- data.frame(rt = as.numeric(data$rt), participant_id = factor(data$participant_id),
+                  cong = as.numeric(as.character(data$cong)) / 2,
+                  prev_cong = as.numeric(as.character(data$prev_cong)) / 2)
+  if (nlevels(x$participant_id) < 2L || any(table(x$cong, x$prev_cong) == 0) ||
+      length(unique(x$cong * 2 + x$prev_cong)) != 4L) stop("Insufficient participants or cells")
+  x
+}
 
-#' Fit statistical model to data
-#'
-#' Handles RMANOVA, LMM with various random effect structures
-#'
-#' @param data Processed data frame with rt, cong, prev_cong, participant_id
-#' @param model_spec List with type, formulas, and control parameters
-#' @param model_name Name for logging
-#' @param branch_id Branch identifier for tracking
-#'
-#' @return List with results: fitted models, comparisons, diagnostics
-fit_model <- function(data, model_spec, model_name, branch_id) {
-  log_branch(logger::INFO, "Fitting {model_name} model for branch: {branch_id}", branch_id)
+participant_contrasts <- function(x) {
+  means <- tapply(x$rt, list(x$participant_id, x$cong, x$prev_cong), mean)
+  if (any(dim(means)[2:3] != 2L)) return(setNames(rep(NA_real_, dim(means)[1]), dimnames(means)[[1]]))
+  means[, 2, 2] - means[, 2, 1] - means[, 1, 2] + means[, 1, 1]
+}
 
-  # Convert to data.frame if needed
-  if (!is.data.frame(data)) {
-    data <- as.data.frame(data)
-  }
+# For a two-by-two within-subject design the exact interaction F is t^2
+# from the one-sample test on complete participants' cell contrasts.
+rm_interaction <- function(x) {
+  d <- participant_contrasts(x)
+  d <- d[is.finite(d)]
+  n <- length(d)
+  if (n < 2L) stop("Fewer than two complete participants")
+  se <- sd(d) / sqrt(n)
+  t <- mean(d) / se
+  list(main_estimate = mean(d), main_std_error = se, main_t_stat = t,
+       main_df = n - 1, main_p_value = 2 * pt(-abs(t), n - 1),
+       F_stat = t^2, F_df1 = 1, F_df2 = n - 1, n_participants = n,
+       n_obs = sum(x$participant_id %in% names(d)), inference_source = "paired_contrast")
+}
 
-  data <- prepare_model_data(data, model_spec$type)
+coefficient_stats <- function(model) {
+  tab <- coef(summary(model))
+  i <- match("cong:prev_cong", rownames(tab))
+  if (is.na(i) || !"Pr(>|t|)" %in% colnames(tab)) stop("Missing interaction test")
+  list(main_estimate = unname(tab[i, "Estimate"]), main_std_error = unname(tab[i, "Std. Error"]),
+       main_t_stat = unname(tab[i, "t value"]), main_p_value = unname(tab[i, "Pr(>|t|)"]),
+       main_df = if ("df" %in% colnames(tab)) unname(tab[i, "df"]) else df.residual(model))
+}
 
-  tryCatch(
-    {
-      result <- switch(model_spec$type,
-        "rmanova" = fit_rmanova(data, model_spec),
-        "lmm" = fit_lmm(data, model_spec),
-        {
-          log_branch(logger::ERROR, "Unknown model type: {model_spec$type}", branch_id)
-          list(error = TRUE, message = "Unknown model type")
-        }
-      )
-
-      result$branch_id <- branch_id
-      result$model_name <- model_name
-      result$n_obs <- nrow(data)
-      result$n_participants <- dplyr::n_distinct(data$participant_id)
-
-      log_branch(
-        logger::INFO,
-        "Model fitting complete for {model_name}: n_obs={result$n_obs}, n_subs={result$n_participants}", branch_id
-      )
-
-      result
+fit_lmm <- function(x, formula, control, reml = TRUE, singular_maxfun = NULL) {
+  warnings <- character()
+  capture <- function(expr) withCallingHandlers(expr,
+    warning = function(w) {
+      warnings <<- c(warnings, conditionMessage(w))
+      invokeRestart("muffleWarning")
     },
-    error = function(e) {
-      log_branch(logger::ERROR, "Model fitting failed for {branch_id}: {e$message}", branch_id)
-      list(
-        error = TRUE,
-        message = e$message,
-        branch_id = branch_id,
-        model_name = model_name
-      )
-    }
-  )
-}
-
-#' Prepare branch data for the requested model family
-#'
-#' LMMs use centered numeric contrasts (-0.5, +0.5). Repeated-measures
-#' ANOVA uses true within-subject factors, because afex::aov_car() extracts
-#' within-subject effects by factor terms and should not be fed numeric
-#' covariates for cong/prev_cong.
-prepare_model_data <- function(data, model_type) {
-  encode_centered <- function(x) {
-    xn <- suppressWarnings(as.numeric(as.character(x)))
-    dplyr::if_else(!is.na(xn) & xn > 0, 0.5, -0.5)
+    message = function(m) {
+      warnings <<- c(warnings, conditionMessage(m))
+      invokeRestart("muffleMessage")
+    })
+  # Defer the Satterthwaite derivatives until the REML fit is eligible.
+  # This is the same lme4 fit underlying lmerTest::lmer.
+  fit <- function() capture(lme4::lmer(as.formula(formula), data = x, REML = reml,
+                                      control = do.call(lme4::lmerControl, control)))
+  maxfun <- control$optCtrl$maxfun
+  limited <- function(mod) identical(control$optimizer, "bobyqa") &&
+    isTRUE(mod@optinfo$conv$opt == 1L)
+  if (!is.null(singular_maxfun)) control$optCtrl$maxfun <- singular_maxfun
+  mod <- fit()
+  first_evaluations <- 0L
+  if (limited(mod) && !is.null(singular_maxfun) && singular_maxfun < maxfun &&
+      !lme4::isSingular(mod)) {
+    # Repeat from the original start so the ordinary optimization path and
+    # convergence diagnostics are preserved for an interior solution.
+    first_evaluations <- as.integer(mod@optinfo$feval)
+    warnings <- character()
+    control$optCtrl$maxfun <- maxfun
+    mod <- fit()
   }
+  exhausted <- limited(mod)
+  boundary <- lme4::isSingular(mod)
+  skip <- !is.null(singular_maxfun) && (boundary || exhausted)
+  if (reml && !skip) mod <- capture(lmerTest::as_lmerModLmerTest(mod))
+  opt <- mod@optinfo
+  messages <- opt$conv$lme4$messages
+  h <- opt$derivs$Hessian
+  g <- opt$derivs$gradient
+  eig <- if (!is.null(h) && all(is.finite(h))) min(eigen(h, symmetric = TRUE, only.values = TRUE)$values) else NA_real_
+  grad <- if (isTRUE(eig > 0) && length(g)) max(pmin(abs(g), abs(solve(chol(h), g)))) else NA_real_
+  sd_pc <- unlist(lapply(lme4::rePCA(mod), function(z) z$sdev))
+  diagnostics <- list(
+    full_is_singular = if (exhausted) NA else boundary, full_repca_min_sd = min(sd_pc),
+    optimizer_evaluations = first_evaluations + as.integer(opt$feval),
+    optimizer_retried = first_evaluations > 0L, optimizer_limit = exhausted,
+    boundary_at_limit = exhausted && boundary,
+    full_rank = sum(sd_pc > 1e-4), optimizer_code = as.integer(opt$conv$opt),
+    max_gradient = grad, min_hessian_eigenvalue = eig,
+    gradient_ok = is.finite(grad) && grad <= control$check.conv.grad$tol,
+    hessian_ok = is.finite(eig) && eig > control$check.conv.hess$tol,
+    warnings = paste(unique(c(warnings, messages, opt$warnings)), collapse = " | "))
+  diagnostics$full_converged <- with(diagnostics, isTRUE(optimizer_code == 0L) && gradient_ok &&
+    hessian_ok && !any(!grepl("boundary .*singular", messages)))
+  list(model = mod, diagnostics = diagnostics, skip = skip)
+}
 
-  encode_within_factor <- function(x) {
-    xn <- suppressWarnings(as.numeric(as.character(x)))
-    out <- dplyr::if_else(!is.na(xn) & xn > 0, "positive", "negative")
-    factor(out, levels = c("negative", "positive"))
+ml_comparison <- function(x, spec) {
+  a <- fit_lmm(x, spec$formula_full, spec$control, FALSE, spec$singular_maxfun)
+  if (a$skip) return(list(comparator_status = "unusable",
+    ml_full_converged = a$diagnostics$full_converged, ml_full_singular = a$diagnostics$full_is_singular,
+    comparator_message = paste("Reduced ML fit skipped after unusable full ML fit.", a$diagnostics$warnings)))
+  b <- fit_lmm(x, spec$formula_null, spec$control, FALSE, spec$singular_maxfun)
+  full <- a$model
+  reduced <- b$model
+  stopifnot(identical(lme4::findbars(formula(full)), lme4::findbars(formula(reduced))),
+            identical(names(lme4::fixef(reduced)), c("(Intercept)", "cong", "prev_cong")),
+            nobs(full) == nobs(reduced))
+  lr <- 2 * as.numeric(logLik(full) - logLik(reduced))
+  df <- attr(logLik(full), "df") - attr(logLik(reduced), "df")
+  stopifnot(df == 1, lr >= -1e-5)
+  ok <- a$diagnostics$full_converged && b$diagnostics$full_converged &&
+    !a$diagnostics$full_is_singular && !b$diagnostics$full_is_singular
+  list(LR_stat = max(0, lr), LR_df = df, LR_p = if (ok) pchisq(max(0, lr), df, lower.tail = FALSE) else NA_real_,
+       AIC_diff = AIC(full) - AIC(reduced), BIC_diff = BIC(full) - BIC(reduced),
+       loglik_full = as.numeric(logLik(full)), loglik_null = as.numeric(logLik(reduced)),
+       ml_full_converged = a$diagnostics$full_converged, ml_full_singular = a$diagnostics$full_is_singular,
+       null_converged = b$diagnostics$full_converged, null_is_singular = b$diagnostics$full_is_singular,
+       comparator_status = if (ok) "usable" else "unusable",
+       comparator_message = paste(a$diagnostics$warnings, b$diagnostics$warnings))
+}
+
+fallback_diagnostic <- function(x, spec) {
+  reductions <- c(main_slopes = "1 + cong + prev_cong", intercept = "1")
+  # Compare the dimensions of the random-effects design, including the interaction.
+  random_dimension <- function(formula) {
+    bar <- lme4::findbars(as.formula(formula))[[1]]
+    ncol(model.matrix(as.formula(call("~", bar[[2]])), x))
   }
-
-  data <- data %>%
-    dplyr::filter(rt > 0) %>%
-    dplyr::filter(is.finite(rt) & !is.na(rt)) %>%
-    dplyr::mutate(participant_id = factor(as.character(participant_id)))
-
-  if (identical(model_type, "rmanova")) {
-    data %>%
-      dplyr::mutate(
-        cong = encode_within_factor(cong),
-        prev_cong = encode_within_factor(prev_cong)
-      )
-  } else {
-    data %>%
-      dplyr::mutate(
-        cong = encode_centered(cong),
-        prev_cong = encode_centered(prev_cong)
-      )
+  for (level in names(reductions)) {
+    f <- sprintf("rt ~ cong * prev_cong + (%s | participant_id)", reductions[[level]])
+    if (random_dimension(f) >= random_dimension(spec$formula_full)) next
+    p <- tryCatch({
+      fit <- fit_lmm(x, f, spec$control, singular_maxfun = spec$singular_maxfun)
+      if (fit$diagnostics$full_converged && !fit$diagnostics$full_is_singular)
+        coefficient_stats(fit$model)$main_p_value else NA_real_
+    }, error = function(e) NA_real_)
+    if (is.finite(p)) return(list(fallback_level = level, fallback_formula = f, fallback_p_value = p))
   }
-}
-
-#' Fit repeated measures ANOVA
-fit_rmanova <- function(data, spec) {
-  log_pipeline(logger::DEBUG, "Fitting RMANOVA with afex::aov_car()")
-
-  # Parse formula for RMANOVA (within/between structure)
-  full_model <- afex::aov_car(
-    as.formula(spec$formula_full),
-    data = data,
-    type = 3,
-    fun_aggregate = mean
-  )
-
-  if (!exists("as_rmanova_stats_table", mode = "function")) {
-    cse_path <- file.path("functions", "cse_term_extraction.R")
-    if (!file.exists(cse_path)) cse_path <- file.path("R", "functions", "cse_term_extraction.R")
-    source(cse_path)
-  }
-  full_stats <- as_rmanova_stats_table(anova(full_model))
-
-  list(
-    type = "rmanova",
-    full_model = full_model,
-    full_stats = full_stats
-  )
-}
-
-fixed_effect_part <- function(formula) {
-  trimws(strsplit(formula, "+ (", fixed = TRUE)[[1]][[1]])
-}
-
-fallback_preserves_fixed_effects <- function(primary_formula, fallback_formula) {
-  identical(fixed_effect_part(primary_formula), fixed_effect_part(fallback_formula))
-}
-
-derive_lmm_fallback_formula <- function(formula) {
-  out <- gsub(
-    "(1 + cong * prev_cong | participant_id)",
-    "(1 + cong + prev_cong | participant_id)",
-    formula,
-    fixed = TRUE
-  )
-  if (identical(out, formula)) {
-    out <- gsub(
-      "(1 + cong + prev_cong | participant_id)",
-      "(1 | participant_id)",
-      formula,
-      fixed = TRUE
-    )
-  }
-  if (identical(out, formula)) return(NA_character_)
-  if (!fallback_preserves_fixed_effects(formula, out)) return(NA_character_)
-  out
-}
-
-fit_lmm_fallback <- function(data, spec, full_model, full_converged) {
-  needs_fallback <- !isTRUE(full_converged) || isTRUE(lme4::isSingular(full_model, tol = 1e-4))
-  fallback_formula <- spec$formula_fallback %||% derive_lmm_fallback_formula(spec$formula_full)
-  if (!needs_fallback || is.na(fallback_formula) || !fallback_preserves_fixed_effects(spec$formula_full, fallback_formula)) {
-    return(list(level = NA_character_, formula = NA_character_, p_value = NA_real_))
-  }
-
-  tryCatch({
-    fallback_model <- lmerTest::lmer(
-      as.formula(fallback_formula),
-      data = data,
-      REML = TRUE,
-      control = do.call(lme4::lmerControl, spec$control %||% list())
-    )
-    coefs <- broom.mixed::tidy(fallback_model, effects = "fixed", conf.int = FALSE)
-    if (!exists("select_cse_coefficient_row", mode = "function")) {
-      cse_path <- file.path("functions", "cse_term_extraction.R")
-      if (!file.exists(cse_path)) cse_path <- file.path("R", "functions", "cse_term_extraction.R")
-      source(cse_path)
-    }
-    cse <- select_cse_coefficient_row(coefs)
-    list(
-      level = "reduced_random_effects",
-      formula = fallback_formula,
-      p_value = cse$p.value[1] %||% NA_real_
-    )
-  }, error = function(e) {
-    list(
-      level = "fallback_error",
-      formula = fallback_formula,
-      p_value = NA_real_
-    )
-  })
-}
-
-#' Fit linear mixed model
-fit_lmm <- function(data, spec) {
-  log_pipeline(logger::DEBUG, "Fitting LMM with lme4 package")
-  log_pipeline(logger::INFO, "LMM formulas: full='{spec$formula_full}' null='{spec$formula_null}'")
-
-  # Fit both full and null models
-  full_model <- lmerTest::lmer(
-    as.formula(spec$formula_full),
-    data = data,
-    REML = TRUE,
-    control = do.call(lme4::lmerControl, spec$control %||% list())
-  )
-
-  null_model <- lmerTest::lmer(
-    as.formula(spec$formula_null),
-    data = data,
-    REML = TRUE,
-    control = do.call(lme4::lmerControl, spec$control %||% list())
-  )
-
-  # Check convergence
-  full_converged <- length(full_model@optinfo$conv$lme4$messages) == 0 &&
-    full_model@optinfo$conv$opt == 0
-  null_converged <- length(null_model@optinfo$conv$lme4$messages) == 0 &&
-    null_model@optinfo$conv$opt == 0
-
-  log_pipeline(
-    logger::DEBUG,
-    "LMM convergence: full={full_converged}, null={null_converged}"
-  )
-
-  # ML models
-  #
-  refit_full <- lme4::refitML(full_model)
-  refit_null <- lme4::refitML(null_model)
-  # Model comparison
-  comparison <- anova(refit_full, refit_null, test = "Chisq")
-
-  # Extract coefficients and confidence intervals
-  coefs <- broom.mixed::tidy(full_model, effects = "fixed", conf.int = TRUE)
-  null_coefs <- broom.mixed::tidy(null_model, effects = "fixed", conf.int = TRUE)
-  random_effects <- broom.mixed::tidy(full_model, effects = "ran_pars")
-  null_random_effects <- broom.mixed::tidy(null_model, effects = "ran_pars")
-
-  assumptions <- check_model_assumptions(full_model)
-  fallback <- fit_lmm_fallback(data, spec, full_model, full_converged)
-
-
-  # Performance metrics
-  performance <- list(
-    full_AIC = AIC(refit_full),
-    full_BIC = BIC(refit_full),
-    null_AIC = AIC(refit_null),
-    null_BIC = BIC(refit_null),
-    LR_stat = comparison$Chisq[2],
-    LR_df = comparison$`Df`[2],
-    LR_p = comparison$`Pr(>Chisq)`[2]
-  )
-
-  list(
-    type = "lmm",
-    full_model = full_model,
-    null_model = null_model,
-    refit_full = refit_full,
-    refit_null = refit_null,
-    full_converged = full_converged,
-    null_converged = null_converged,
-    coefficients = coefs,
-    null_coefficients = null_coefs,
-    random_effects = random_effects,
-    null_random_effects = null_random_effects,
-    fallback_level = fallback$level,
-    fallback_formula = fallback$formula,
-    fallback_p_value = fallback$p_value,
-    comparison = comparison,
-    performance = performance,
-    assumptions = assumptions
-  )
-}
-
-#' Model diagnostics and validation
-check_model_assumptions <- function(model) {
-  if (inherits(model, "lmerMod")) {
-    residuals <- residuals(model)
-
-    # Homogeneity of variance (Levene's test via anova residuals)
-    levene_approx <- var(residuals) # Simplified; use car::leveneTest for proper test
-
-    return(list(
-      variance = levene_approx
-    ))
-  }
-
-  NULL
+  list(fallback_level = "unavailable")
 }

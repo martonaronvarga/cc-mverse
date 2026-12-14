@@ -1,3 +1,4 @@
+# Historical figures for the archived analysis schema. Current plots are in reporting.R.
 # R/functions/analysis_plots.R
 # Multiverse Visualization
 #
@@ -1029,9 +1030,7 @@ plot_branch_health <- function(branch_health_df) {
   df <- branch_health_df %>%
     prepare_plot_labels() %>%
     dplyr::mutate(
-      n_singular_only = n_singular,
-      n_nonconv_only = n_converged - n_usable + n_singular, # non-converged but not singular
-      n_nonconv_only = pmax(n_no_error - n_converged, 0),
+      n_nonconv_only = pmax(n_total - n_usable - n_error - n_singular, 0),
       label = paste(model_type_label, transformation_label, sep = "\n")
     ) %>%
     dplyr::select(

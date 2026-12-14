@@ -29,27 +29,29 @@ validate_branch_table <- function(branches, config = NULL) {
   )
   add_failure("branch_id is unique", length(unique(branches$branch_id)) == nrow(branches))
 
-  data_key <- paste(
-    branches$sample_size, branches$subsample_id, branches$transformation,
-    branches$outlier, branches$effect_condition, branches$strip_method,
-    sep = "__"
-  )
-  expected_data_branches <- length(unique(data_key))
-  add_failure("data_id count matches model-agnostic data key", length(unique(branches$data_id)) == expected_data_branches)
+  axes <- c("sample_size", "subsample_id", "transformation", "outlier", "effect_condition", "strip_method")
+  n_data <- dplyr::n_distinct(branches$data_id)
+  add_failure("data_id maps one-to-one to data axes",
+              n_data == dplyr::n_distinct(branches[axes]) &&
+              n_data == dplyr::n_distinct(branches[c(axes, "data_id")]))
 
   if (!is.null(config)) {
     subsample_counts <- vapply(config$sample_sizes, function(ss) {
-      if (abs(ss - 1.0) < 1e-6) 1L else as.integer(config$n_subsamples)
+      if (ss == 1) 1L else as.integer(config$n_subsamples)
     }, integer(1))
     expected_subsample_rows <- sum(subsample_counts)
     expected_per_model_free_axes <- expected_subsample_rows *
       length(config$transformations) * length(config$outlier_methods)
+    effects <- config$effect_conditions
+    if (is.null(effects)) effects <- c("present", "null_interaction")
+    variants <- ("present" %in% effects) + ("null_interaction" %in% effects) * length(config$strip_methods)
+    add_failure("effect conditions match configuration", setequal(unique(branches$effect_condition), effects))
     expected_rows <- expected_per_model_free_axes * length(config$models) *
-      (1L + length(config$strip_methods))
-    expected_data_rows <- expected_per_model_free_axes * (1L + length(config$strip_methods))
+      variants
+    expected_data_rows <- expected_per_model_free_axes * variants
 
     add_failure("branch row count matches config axes", nrow(branches) == expected_rows)
-    add_failure("data branch count matches config axes", length(unique(branches$data_id)) == expected_data_rows)
+    add_failure("data branch count matches config axes", n_data == expected_data_rows)
   }
 
   if (length(failures) > 0) {
@@ -58,7 +60,7 @@ validate_branch_table <- function(branches, config = NULL) {
 
   data.frame(
     n_branches = nrow(branches),
-    n_data_branches = length(unique(branches$data_id)),
+    n_data_branches = n_data,
     n_models = length(unique(branches$model)),
     n_sample_size_levels = length(unique(branches$sample_size)),
     n_subsample_ids = length(unique(branches$subsample_id)),

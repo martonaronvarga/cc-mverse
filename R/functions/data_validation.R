@@ -9,7 +9,7 @@ validate_required_columns <- function(df, required, context = "data") {
 }
 
 validate_binary_pm1 <- function(x, column, context = "data", allow_na = FALSE) {
-  values <- suppressWarnings(as.numeric(x))
+  values <- suppressWarnings(as.numeric(as.character(x)))
   bad_na <- is.na(values)
   bad_code <- !bad_na & !values %in% c(-1, 1)
   if ((!allow_na && any(bad_na)) || any(bad_code)) {
@@ -38,7 +38,7 @@ validate_trial_order <- function(df, context = "data") {
     return(invisible(TRUE))
   }
   bad <- vapply(split(df$trial_index, df$participant_id), function(x) {
-    values <- suppressWarnings(as.numeric(x))
+    values <- suppressWarnings(as.numeric(as.character(x)))
     any(is.na(values)) || any(diff(values) < 0)
   }, logical(1))
   if (any(bad)) {
@@ -52,7 +52,7 @@ validate_transformed_rt <- function(df, context = "data", transformation = NULL)
     return(invisible(TRUE))
   }
   rt <- suppressWarnings(as.numeric(df$rt))
-  if (transformation == "log_rt" && any(!is.finite(log(rt)))) {
+  if (transformation == "log_rt" && any(!is.finite(rt))) {
     stop(context, " has RT values invalid for log_rt transformation")
   }
   invisible(TRUE)
@@ -80,18 +80,22 @@ validate_cse_branch_data <- function(
   allow_missing_rt = FALSE,
   allow_missing_prev = FALSE,
   transformation = NULL,
+  already_transformed = FALSE,
   validate_order = TRUE
 ) {
   validate_required_columns(df, required, context)
   validate_binary_pm1(df$cong, "cong", context, allow_na = FALSE)
   validate_binary_pm1(df$prev_cong, "prev_cong", context, allow_na = allow_missing_prev)
-  validate_positive_rt(df$rt, context, allow_na = allow_missing_rt)
+  if (!nrow(df) || anyNA(df$participant_id) || any(!nzchar(trimws(df$participant_id)))) {
+    stop(context, " has no trials or missing participant identifiers")
+  }
+  if (!already_transformed || !identical(transformation, "log_rt")) validate_positive_rt(df$rt, context, allow_na = allow_missing_rt)
   validate_transformed_rt(df, context, transformation = transformation)
   if (validate_order) validate_trial_order(df, context)
 
   usable <- df
   if (allow_missing_rt) usable <- usable[!is.na(suppressWarnings(as.numeric(usable$rt))), , drop = FALSE]
   if (allow_missing_prev) usable <- usable[!is.na(suppressWarnings(as.numeric(usable$prev_cong))), , drop = FALSE]
-  validate_participant_cells(usable, context, min_cell_n = min_cell_n)
+  if (min_cell_n > 0L) validate_participant_cells(usable, context, min_cell_n = min_cell_n)
   invisible(TRUE)
 }

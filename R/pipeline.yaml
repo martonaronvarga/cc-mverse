@@ -9,6 +9,10 @@
 # Data
 # ==========================================================================
 data:
+  # Set rebuild to false to use an already indexed CSV.
+  rebuild: true
+  raw_dir: data/raw
+  exclude_disagreements: false
   raw_csv: all_indexed.csv
   n_participants: 20
   n_trials: 100
@@ -36,6 +40,7 @@ analysis:
   effect_conditions: [present, null_interaction]
   strip_methods: [shuffle, additive_qmap, additive_qmap_trial_bin, local_mean_residual, local_median_residual]
   alpha: 0.05
+  null_scale: raw
 
 # ==========================================================================
 # Models (R only)
@@ -48,17 +53,22 @@ models:
   lmm_intercept:
     type: lmm
     formula_full: "rt ~ cong * prev_cong + (1 | participant_id)"
-    formula_null: "rt ~ 1 + (1 | participant_id)"
+    formula_null: "rt ~ cong + prev_cong + (1 | participant_id)"
 
   lmm_cong_slope:
     type: lmm
     formula_full: "rt ~ cong * prev_cong + (1 + cong | participant_id)"
-    formula_null: "rt ~ 1 + (1 + cong | participant_id)"
+    formula_null: "rt ~ cong + prev_cong + (1 + cong | participant_id)"
 
   lmm_full_slope:
     type: lmm
     formula_full: "rt ~ cong * prev_cong + (1 + cong * prev_cong | participant_id)"
-    formula_null: "rt ~ 1 + (1 + cong * prev_cong | participant_id)"
+    formula_null: "rt ~ cong + prev_cong + (1 + cong * prev_cong | participant_id)"
+
+  participant_fe:
+    enabled: false
+    type: lm
+    formula_full: "rt ~ participant_id + cong * prev_cong"
 
   lmm_optimizer:
     name: bobyqa
@@ -71,8 +81,10 @@ models:
 # ==========================================================================
 modes:
   test:
-    n_participants: 5
-    n_trials: 20
+    use_simulated_data: true
+    rust_release: false
+    n_participants: 32
+    n_trials: 80
     n_workers: 1
     log_level: info
     # Reduced axes for quick smoke test
@@ -82,6 +94,25 @@ modes:
     outlier_methods: [none]
     effect_conditions: [present]
     strip_methods: [shuffle]
+
+  pilot:
+    n_workers: 2
+    rust_release: false
+    pilot_per_study: 6
+    sample_sizes: [0.5, 1]
+    n_subsamples: 1
+    outlier_methods: [none]
+    model_chunk_size: 4
+
+  calibration:
+    n_workers: 2
+    n_participants: 40
+    n_trials: 80
+    rust_release: false
+    sample_sizes: [1]
+    n_subsamples: 1
+    outlier_methods: [none]
+    effect_conditions: [present]
 
   local:
     n_workers: 4
@@ -111,14 +142,17 @@ modes:
     n_workers: 300
     log_level: info
     model_chunk_size: 100
+    # Check for a boundary at this BOBYQA evaluation limit. Interior
+    # candidates still get the normal budget. Omit for all follow-up fits.
+    singular_maxfun: 3000
 
 
 # ==========================================================================
 # Execution/cache policy
 # ==========================================================================
 execution:
-  # Number of model branches per dynamic targets worker task. This keeps the
-  # targets graph coarse while preserving embarrassingly parallel execution.
+  # Approximate fits per worker task. Batch whole dataset checkpoints.
+  # Scheduling changes preserve completed fits.
   model_chunk_size: 20
   overwrite_results: false
 
@@ -126,7 +160,9 @@ execution:
 # HPC / SLURM resources
 # ==========================================================================
 slurm:
-  partition: hpc2019
+  partition: ""
+  # One-based task indices. Set below the site's MaxArraySize.
+  array_limit: 999
 
   rust:
     cpus: 17
@@ -160,3 +196,12 @@ rust:
 logging:
   level: info
   save_logs: true
+
+calibration:
+  replicates: 2000
+  scales: [raw, log]
+  # D in ms on raw RT. Divide by 500 for the log-scale scenarios.
+  effects: [-10, 0, 10]
+  slope_sd: [0, 20]
+  serial_correlation: [0, 0.4]
+  study_offsets: [-40, -20, 0, 20, 40]

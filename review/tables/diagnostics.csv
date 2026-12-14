@@ -1,0 +1,13 @@
+strip_method,transformation,branches,passed,row_order_failed,missing_post_error,incomplete,invalid,max_abs_mean
+"additive_qmap","log_rt",11010,11010,0,11010,4418,1923,0.00713940426534307
+"additive_qmap","no_log_rt",11010,9183,0,11010,4418,1923,4.51285141388826
+"additive_qmap_trial_bin","log_rt",11010,11010,0,11010,4700,2184,0.00719871993186531
+"additive_qmap_trial_bin","no_log_rt",11010,8825,0,11010,4700,2184,4.70545524787408
+"local_mean_residual","log_rt",11010,11010,0,11010,4771,1294,0.0111365654801098
+"local_mean_residual","no_log_rt",11010,8898,0,11010,4771,1294,6.78568742619312
+"local_median_residual","log_rt",11010,11010,0,11010,4323,1355,0.00931059383777932
+"local_median_residual","no_log_rt",11010,9165,0,11010,4323,1355,7.18470824378842
+"none","log_rt",11010,0,0,11010,4287,0,0.0369400198821562
+"none","no_log_rt",11010,0,0,11010,4287,0,25.4585123650644
+"shuffle","log_rt",11010,0,11010,11010,4378,0,0.0118418897184324
+"shuffle","no_log_rt",11010,0,11010,11010,4378,0,8.22966316348023

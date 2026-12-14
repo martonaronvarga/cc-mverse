@@ -1,3 +1,5 @@
+> This document records the earlier design. See the [current pipeline](pipeline_reproducibility.md) and [launcher](quick_start.md) for executable instructions.
+
 # Design & Architecture Document
 
 ## Executive Summary

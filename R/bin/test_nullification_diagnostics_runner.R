@@ -4,6 +4,7 @@ function_path <- file.path("functions", "nullification_diagnostics.R")
 if (!file.exists(function_path)) {
   function_path <- file.path("R", "functions", "nullification_diagnostics.R")
 }
+source(file.path(dirname(function_path), "logging.R"))
 source(function_path)
 
 check <- function(label, value) {
@@ -33,7 +34,7 @@ make_df <- function(cse = 0) {
   do.call(rbind, rows)
 }
 
-input_dir <- file.path("R", "outputs", "analysis", "diagnostic_runner_smoke_inputs")
+input_dir <- file.path(tempdir(), "diagnostic_runner_smoke_inputs")
 if (!dir.exists(input_dir)) dir.create(input_dir, recursive = TRUE, showWarnings = FALSE)
 write.csv(
   make_df(0),
@@ -46,7 +47,7 @@ write.csv(
   row.names = FALSE
 )
 
-output <- file.path("R", "outputs", "analysis", "nullification_diagnostics_runner_smoke.csv")
+output <- file.path(tempdir(), "nullification_diagnostics_runner_smoke.csv")
 write_nullification_diagnostics_for_dir(input_dir, output)
 out <- read.csv(output, stringsAsFactors = FALSE)
 

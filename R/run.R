@@ -1,51 +1,65 @@
-# R/run.R — Pipeline entry point
-#
-# Reads resolved YAML (produced by multiverse.sh), saves state, runs pipeline.
-# Usage: Rscript run.R --mode local --config /path/to/.pipeline.resolved.yaml
-
-
-invisible(lapply(
-  list.files("functions", pattern = "\\.R$", full.names = TRUE),
-  source
-))
-invisible(capture.output(suppressMessages(suppressWarnings(load_all_packages()))))
-
-# ---- Load config (YAML + CLI overrides) ----
-cli <- parse_cli()
-config <- load_config(mode = cli$mode, config_path = cli$config_path)
-
-# ---- Paths & logging ----
-paths <- init_project_paths(".")
-run_id <- setup_logging(log_level = config$log_level, log_dir = paths$logs)
-
-logger::log_info("=== Multiverse Pipeline ===")
-logger::log_info("Mode: {config$mode} | Workers: {config$n_workers} | Run: {run_id}")
-
-# ---- Generate branches & save state for _targets.R ----
+#!/usr/bin/env Rscript
+source("functions/runtime.R")
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) && args[1] %in% c("-h", "--help")) {
+  cat("Usage  ./multiverse.sh MODE [--config FILE] [--workers N] [--model-chunk-size N]\n",
+      "  [--alpha P] [--null-scale raw|log] [--output DIR] [--overwrite] [--dry-run]\n",
+      "  [--raw-csv FILE] [--exclude-disagreements] [--replicates N] [--log-level LEVEL]\n",
+      "  [--preflight [--estimate-from RUN]] [--canary] [--prepare-only] [--tables-only] [--verify]\n",
+      "Modes  test pilot focused resampling_pilot local calibration hpc\n")
+  quit()
+}
+opts <- parse_cli(args)
+load_pipeline(tables_only = opts$tables_only)
+config <- load_config(opts$mode, opts$config_path, opts$overrides)
+if (opts$tables_only) config$tables_only <- TRUE
+if (opts$canary) config <- canary_config(config)
+if (opts$prepare_only) config$prepare_only <- TRUE
+if (config$is_hpc) validate_slurm(config)
 branches <- generate_all_branches(config)
-
-# Do not configure crew/targets here. targets::tar_make() evaluates _targets.R
-# in its own callr process, and _targets.R configures the controller there.
-# Configuring here creates a second unused controller and noisy duplicate logs.
-save_pipeline_state(
-  config   = config,
-  paths    = paths,
-  branches = branches,
-  logging  = list(log_level = config$log_level, run_id = run_id)
-)
-
-# ---- Initialize results schema & run ----
-initialize_results_schema(paths$outputs_results)
-
-tryCatch(
-  {
-    logger::log_info("Starting targets pipeline...")
-    targets::tar_make()
-  },
-  error = function(e) {
-    logger::log_error("Pipeline failed: {e$message}")
-    stop(e)
-  }
-)
-logger::log_info("Results: {paths$outputs_results}")
-logger::log_info("Logs: {file.path(paths$logs, paste0('pipeline_', run_id, '.log'))}")
+invisible(validate_branch_table(branches, config))
+plan <- NULL
+if (config$mode == "calibration") {
+  plan <- calibration_design(config)
+  message(nrow(plan), " independent datasets and ", nrow(plan) * nrow(branches) / length(config$transformations), " fits")
+} else {
+  message(nrow(branches), " model branches on ", n_distinct(branches$data_id), " processed datasets")
+}
+if (opts$dry) {
+  if (config$is_hpc) show_submission_plan(config, nrow(branches))
+  quit()
+}
+dir.create(opts$output, recursive = TRUE, showWarnings = FALSE)
+if (opts$preflight) {
+  source("functions/pipeline_readiness.R")
+  report <- check_launch(config, branches, normalizePath(opts$output, mustWork = TRUE), opts$estimate_from)
+  quit(status = as.integer(any(report$status == "fail")))
+}
+if (config$is_hpc && !nzchar(Sys.which("sbatch"))) stop("Missing sbatch. Run hpc --preflight on the submission host.")
+state <- make_state(config, normalizePath(opts$output), branches, processor(config), plan)
+run <- state$paths$run
+message("Run directory ", run)
+readr::write_csv(branches, file.path(run, "branches.csv"), num_threads = 1)
+saveRDS(branches, file.path(run, "branches.rds"))
+if (config$is_hpc) {
+  submit_job(state, "controller")
+} else {
+  invisible(run_targets(run))
+}
+if (opts$prepare_only) {
+  stopifnot(file.exists(file.path(run, "prepared.csv")))
+  message("Processed datasets ready ", file.path(run, "prepared.csv"))
+  quit()
+}
+stopifnot(file.exists(file.path(run, "manifest.csv")))
+if (opts$verify || opts$canary)
+  run_checked(file.path(R.home("bin"), "Rscript"), c("--vanilla", "bin/verify_run.R", run))
+if (opts$canary) {
+  health <- data.table::fread(file.path(run, "report", "fit_health.csv"))
+  if (any(health$errors > 0)) stop("Canary fit errors. Inspect report/model_results.csv before scaling up.")
+  if (any(health$usable < health$planned)) warning("Some canary fits were unusable. Inspect report/fit_health.csv.")
+}
+if (opts$tables_only) message("Analysis tables ", file.path(run, "report")) else
+  message("Validated report ", file.path(run, "report", "index.html"))
+message("Target timings ", file.path(run, "execution.csv"))
+message("Manifest ", file.path(run, "manifest.csv"))

@@ -67,8 +67,9 @@ check("signature file is written", file.exists(sig_path))
 check("matching signature validates", !inherits(try(validate_processed_cache_signature(config, paths, branch_specs, input_csv, current = sig1), silent = TRUE), "try-error"))
 
 writeLines("fn main() { println!(\"changed\"); }", file.path(tmp_root, "rust", "src", "main.rs"))
-check("changed Rust source does not invalidate processed cache", !inherits(try(validate_processed_cache_signature(config, paths, branch_specs, input_csv), silent = TRUE), "try-error"))
+check("changed Rust source invalidates processed cache", inherits(try(validate_processed_cache_signature(config, paths, branch_specs, input_csv), silent = TRUE), "try-error"))
 
+write_processed_cache_signature(config, paths, branch_specs, input_csv)
 writeLines("binary-v2", file.path(tmp_root, "rust", "target", "release", "process"))
 stale <- inherits(try(validate_processed_cache_signature(config, paths, branch_specs, input_csv), silent = TRUE), "try-error")
 check("changed Rust binary invalidates signature", stale)

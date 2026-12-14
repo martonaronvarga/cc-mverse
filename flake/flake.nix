@@ -57,6 +57,10 @@
             future
             future_batchtools
             #for testing:
+            digest
+            openssl
+            htmltools
+            ragg
             data_table
             lme4
             lmerTest
@@ -156,7 +160,7 @@
             rustToolchainHost
             pkgs.rust-analyzer
             pkgs.openssl
-            pkgs.cargo
+            pkgs.python3
             pkgs.clang
             pkgs.libclang
             pkgs.libgcc.lib
@@ -165,9 +169,22 @@
           shellHook = ''
             echo "dev shell with R & Rust available"
             echo "  nix build ./flake#process-static  — static musl binary for HPC"
-            echo "  nix build                   — native debug/dev binary"
-            echo "  ./rust_to_hpc.sh user@host  — deploy to HPC"
+            echo "  nix build ./flake           — native processor"
+            echo "  ./R/multiverse.sh test      — synthetic run"
           '';
+          # Keep PNG and PDF text metrics stable across workstations and workers.
+          FONTCONFIG_FILE = pkgs.makeFontsConf {
+            fontDirectories = [pkgs.liberation_ttf];
+            impureFontDirectories = [];
+            includes = [
+              (pkgs.writeText "report-fonts.conf" ''
+                <fontconfig>
+                  <alias><family>sans-serif</family><prefer><family>Liberation Sans</family></prefer></alias>
+                  <alias><family>sans</family><prefer><family>Liberation Sans</family></prefer></alias>
+                </fontconfig>
+              '')
+            ];
+          };
           LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (buildInputs ++ nativeBuildInputs);
           PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";

@@ -1,7 +1,7 @@
 #!/usr/bin/env Rscript
 
 args <- commandArgs(trailingOnly = TRUE)
-input_path <- if (length(args) >= 1) args[[1]] else "all_indexed.csv"
+input_path <- if (length(args) >= 1) args[[1]] else "data/processed/all_indexed_unfiltered.csv"
 output_dir <- if (length(args) >= 2) args[[2]] else file.path("outputs", "analysis")
 
 function_path <- file.path("functions", "design_integrity.R")

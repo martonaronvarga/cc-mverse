@@ -1,81 +1,53 @@
-# Pipeline Reproducibility And Cache Policy
+# Pipeline state and reproducibility
 
-This note defines the lightweight local smoke command and cache invalidation policy for the audit. It does not replace full `targets` orchestration.
+Run `./R/multiverse.sh MODE` again with the same output root to resume. Each invocation gets a fresh run directory and publication manifest. The targets store persists in `cache/targets` under the output root. Empirical runs share a store for a processed design. Calibration runs share a store for a simulation and model specification. Earlier v2 fits with matching stage keys remain reusable when the reporting code changes.
 
-## Local smoke command
+## What changes trigger work
 
-Run from the repository root:
+| Change | Stages that need new results |
+| --- | --- |
+| Workers, log level or worker batch size | Only verification and publication on a complete cache |
+| Figure styling, labels or HTML | Figures and HTML |
+| Numerical reporting code | Analysis tables, figures and HTML |
+| Alpha | Confidence intervals, decisions, summaries and plots for that alpha |
+| Formula, optimizer or enabled models | Model checkpoints and report |
+| Diagnostic calculations | Diagnostics and report |
+| Processor binary, null scale or sampled data grid | Processing, model checkpoints, diagnostics and report |
+| Pilot size or seed | Participant selection and downstream work. The indexed empirical cohort is reusable |
+| Raw study bytes or disagreement policy | Cohort reconstruction and downstream work |
 
-```sh
-Rscript R/bin/run_local_smoke_checks.R
+The full inventory of source and executable hashes, runtime versions and resolved configuration lives in each run. Stage keys include the applicable inputs. Direct, untrimmed calibration uses R alone and skips the processor build. Calibration checkpoints include the simulation design and seeds. Empirical checkpoints exclude unrelated calibration settings.
+
+The model checkpoint contains estimates, standard errors, degrees of freedom, p-values and fit health. A valid primary fit has status `usable` until the report applies the requested alpha. Read the published model CSV for decisions and confidence intervals.
+
+## Execution order
+
+1. The launcher resolves the grid. A dry run ends here. A real run saves the branch specifications and, for calibration, one simulation plan with the seeds.
+2. The controller locks the shared stages. The `dependency_preflight` target always checks the cache. Subsequent tasks under this lock can reuse the verified checkpoint receipts.
+3. For empirical data, cohort construction and input selection feed processing. A `--prepare-only` run stops here and writes a preparation receipt. Model fitting and diagnostics both depend on processed data. The `descriptives` target keeps participant contrasts, matched study comparisons and any additional full-population generator checks independent of alpha. Calibration uses `simulations` instead of these empirical stages.
+4. The `tables` target applies alpha and computes numerical summaries. The `rendered` target reads only the resulting tables to generate figures and HTML. Each stage has its own receipt.
+5. After a successful graph build the controller publishes a fresh copy under the same lock. It checks the SHA-256 hashes against the receipts, saves `execution.csv` and writes the manifest last. Publication runs even when every reusable target was skipped.
+
+## Integrity and recovery
+
+Targets tracks small receipt files. Preflight checks signed stage contents even on a warm run. Verification still reads the processed Parquet bytes and can be I/O intensive on a large grid. The controller splits large checksum lists across its CPU allocation. Interrupted work without a completion receipt can be retried. A damaged signed cache raises an error. Use `--overwrite` for a separate generation without touching the old cache.
+
+For this invocation, use `execution.csv`. It gives the name, status and elapsed seconds of each target. Skipped targets have missing durations. A completed target may have found matching receipts without refitting anything. The controller log reports how many empirical chunks were pending. Timing the launcher also captures startup, graph scheduling and publication.
+
+To inspect the shared store across invocations, run the following in R from the project root with the actual run directory.
+
+```r
+state <- readRDS(file.path(run_directory, "state.rds"))
+timings <- targets::tar_meta(store = state$paths$targets, fields = c(name, seconds, time))
+subset(timings, !is.na(seconds))
 ```
 
-The smoke command runs narrow assertion scripts for:
+The store describes its most recent builds. The manifest in each run describes that publication.
 
-- fixed-effect CSE term extraction;
-- random-effect variance extraction;
-- LMM diagnostic helpers;
-- branch-generation invariants;
-- CSE definition comparisons;
-- defensive data validation;
-- branch/data/path IDs;
-- processed parquet cache signatures;
-- pipeline readiness reporting;
-- shuffle adversarial diagnostics;
-- nullification diagnostics;
-- processed-style nullification diagnostic filename parsing.
+## Sampling and outputs
 
-It intentionally avoids heavy model fitting, full `targets`, and Rust recompilation.
+The Rust processor constructs a sorted roster before the seeded shuffle, writes one list of IDs per draw, and reuses it across every effect. Sampling uses the ceiling of the requested fraction times the eligible participant count. A full sample contributes one draw. R checks expected data IDs, participant identities, source-row ordering and predictor labels. Rows can only disappear under trimming. The membership table and published diagnostics include pre-trimming hashes and before/after counts. Participants may appear in multiple dependent draws.
 
-A bounded all-indexed nullification smoke is also available:
+The run's resolved.yaml records build, source, input, configuration and package information. The branch and chunk CSVs specify exact membership. Model results include outcomes for failed fits. A publication manifest with file sizes and SHA-256 checksums appears only after report creation and validation. Paths in it point into the private workspace. Keep cache directories with the run if you need the underlying intermediate files.
 
-```sh
-Rscript R/bin/run_all_indexed_nullification_smoke.R
-```
-
-This command samples participants from each study, runs Rust on `present` and `null_interaction:local_median_residual`, writes paired nullification diagnostics, and fails only if pooled mean/median CSE remains large. Because the bounded subset is intentionally small, strict preservation gates may warn even when the full-data `local_median_residual` diagnostic passes.
-
-## Cache invalidation policy
-
-Processed Rust outputs and downstream model results should be considered stale when any of these change:
-
-- `R/all_indexed.csv` or upstream data construction in `R/mverse_indexed.Rmd`;
-- `pipeline.yaml` or resolved branch config;
-- branch ID/data ID formatters in `R/functions/config.R` or `R/functions/paths.R`;
-- Rust nullification code in `R/rust/src/lib.rs`;
-- Rust dependencies or `R/rust/Cargo.lock`;
-- qmap/shuffle policy decisions affecting nullification semantics;
-- preprocessing order, outlier definitions, transformation definitions, or model formulas;
-- R package versions affecting model fitting or parquet IO;
-- Arrow/Polars/parquet compatibility changes.
-
-## Targets policy
-
-`R/_targets.R` now treats processed parquet outputs as concrete file dependencies and computes a processed-cache signature before model fitting. The signature is stored at `R/data/metadata/processed_cache_signature.rds` when Rust arguments are generated or the Rust processor is called. The signature includes:
-
-- raw input path, size, and checksum;
-- Rust CLI arguments derived from the active config;
-- expected data IDs;
-- `pipeline.yaml` / `.pipeline.resolved.yaml` when present;
-- branch/path/Rust interop helpers that define IDs and Rust arguments;
-- Rust source files plus `Cargo.toml` and `Cargo.lock`.
-
-`processed_data_dir` refuses to continue if required parquet files exist but the stored signature does not match the current raw/config/Rust inputs. `R/bin/check_processed_cache_signature.R` exposes the same validation for launch scripts, and `R/multiverse.sh hpc` now reruns the Rust job when the signature is stale or missing instead of checking only the number of parquet files. This prevents a controller run from silently fitting models against stale processed files.
-
-## Current status
-
-Implemented:
-
-- local smoke orchestrator: `R/bin/run_local_smoke_checks.R`;
-- dependency reports: `R/bin/write_dependency_report.R`;
-- data contract: `R/docs/audit_data_contract.md`;
-- processed parquet cache signatures: `R/functions/cache_signature.R`;
-- targets signature validation before model fitting: `R/_targets.R`;
-- launcher-side signature validation: `R/bin/check_processed_cache_signature.R`;
-- Rust/HPC signature writing from argument generation and SLURM script generation;
-- pipeline readiness report: `R/bin/check_pipeline_readiness.R` writes `pipeline_readiness_report.csv` with raw/config/target/cache/dependency/HPC checks;
-- CSV-wide visual coverage: `R/bin/plot_csv_outputs.R` and target `csv_output_plot_files` render a PNG for every analysis CSV, write `figures/csv_outputs/csv_output_plot_manifest.csv`, and build `figures/csv_outputs/index.html` as a quick visual gallery. Saturated `TPR == 1` ROC tables switch to an FPR-centered view so all-perfect detection does not hide false-positive differences.
-
-Still open:
-
-- full tiny end-to-end `targets` smoke mode.
+The previous shared _config and outputs/analysis layout is historical. The compatibility utilities for June CSVs and files in attic describe that version. Use the v2 launcher and reports for new analyses.

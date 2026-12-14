@@ -14,8 +14,8 @@ installed_pkg_version <- function(pkg) {
 }
 
 build_dependency_report <- function(core_packages = c(
-  "targets", "tarchetypes", "dplyr", "tidyr", "purrr", "readr", "arrow",
-  "lme4", "afex", "broom", "broom.mixed", "ggplot2", "logger", "yaml"
+  "targets", "dplyr", "readr", "tidyr", "purrr", "tibble", "ggplot2", "arrow",
+  "lme4", "lmerTest", "logger", "glue", "yaml", "digest", "openssl", "data.table", "ragg", "htmltools"
 )) {
   r_packages <- data.frame(
     package = core_packages,

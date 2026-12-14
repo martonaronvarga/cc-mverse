@@ -128,3 +128,27 @@ fn sample_data_fraction_keeps_expected_participants() {
         "kept participants should match ceil(P * frac)"
     );
 }
+
+#[test]
+fn shared_outlier_cutoffs_preserve_rows_and_order() -> anyhow::Result<()> {
+    use multiverse_analysis::OutlierFilter;
+    // Even length, ties, threshold boundaries and one large outlier.
+    let values = [5., 4., 1., 3., 2., 4., 7., 90.];
+    let df = df!("rt" => values)?;
+    let filter = OutlierFilter::new(&df);
+    let retained = |method| -> anyhow::Result<Vec<f64>> {
+        let frame = filter.filter(method)?;
+        Ok(frame.column("rt")?.f64()?.into_no_null_iter().collect())
+    };
+    // Median 4, absolute deviations 0, 0, 1, 1, 2, 3, 3, 86.
+    assert_eq!(retained(OutlierMethod::Mad(1.))?, [5., 4., 3., 4.]);
+    assert_eq!(retained(OutlierMethod::Sd(2.))?, values[..7]);
+    assert_eq!(retained(OutlierMethod::Mad(2.))?, values[..7]);
+    assert_eq!(retained(OutlierMethod::Sd(3.))?, values);
+    assert_eq!(retained(OutlierMethod::None)?, values);
+
+    let odd = df!("rt" => [6., 6., 6., 2., 9.])?;
+    let result = OutlierFilter::new(&odd).filter(OutlierMethod::Mad(3.))?;
+    assert_eq!(result.height(), 3);
+    Ok(())
+}

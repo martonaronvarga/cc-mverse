@@ -1,79 +1,55 @@
 #!/usr/bin/env Rscript
+if (dir.exists("R/functions")) setwd("R")
+source("functions/runtime.R")
+load_pipeline()
+source("functions/pipeline_readiness.R")
+fails <- function(x) inherits(try(x, silent = TRUE), "try-error")
 
-source_path <- function(path) {
-  if (file.exists(path)) return(path)
-  file.path("R", path)
-}
-source(source_path(file.path("functions", "logging.R")))
-source(source_path(file.path("functions", "paths.R")))
-source(source_path(file.path("functions", "config.R")))
-source(source_path(file.path("functions", "rust_interop.R")))
-source(source_path(file.path("functions", "cache_signature.R")))
-source(source_path(file.path("functions", "dependency_report.R")))
-source(source_path(file.path("functions", "pipeline_readiness.R")))
+cfg <- load_config("hpc")
+validate_slurm(cfg)
+waves <- array_waves(cfg, 5285L)
+stopifnot(nrow(waves) == 6L, max(waves$tasks) == 999, tail(waves$tasks, 1) == 290,
+          all(unlist(Map(function(start, n) start + seq_len(n), waves$offset, waves$tasks)) == 1:5285))
+canary <- canary_config(cfg)
+branches <- generate_all_branches(canary)
+stopifnot(nrow(branches) == 8L, identical(unique(branches$sample_size), c(.1, 1)),
+          all(branches$subsample_id == 1L), identical(cfg$models, canary$models),
+          all(branches$effect_condition == "present"), all(branches$outlier == "none"))
+cfg$slurm$array_limit <- 0L
+stopifnot(fails(validate_slurm(cfg)), fails(parse_cli(c("calibration", "--canary"))),
+          fails(parse_cli(c("hpc", "--estimate-from", "some-run"))),
+          fails(parse_cli(c("local", "--dry-run", "--preflight"))))
 
-check <- function(label, value) {
-  if (!isTRUE(value)) stop("FAILED: ", label)
-  cat("ok -", label, "\n")
-}
+design <- distinct(branches, data_id, .keep_all = TRUE)
+reference <- filter(design, sample_size == 1)
+reference$bytes <- 100
+estimate <- project_parquets(design, reference)
+stopifnot(abs(estimate$bytes - 110) < 1e-8, estimate$approximate == 0L,
+          fails(project_parquets(design, bind_rows(reference, reference))))
+design$transformation[1] <- "log_rt"
+stopifnot(project_parquets(design, reference)$approximate == 1L)
+cfg <- load_config("test")
+path <- tempfile("preflight-")
+dir.create(path)
+report <- check_launch(cfg, generate_all_branches(cfg), path)
+stopifnot(!any(report$status == "fail"), !dir.exists(file.path(path, "cache")),
+          !dir.exists(file.path(path, "runs")), length(list.files(path, "[.]csv$")) == 1L)
+cfg$use_simulated_data <- FALSE
+cfg$rebuild <- FALSE
+cfg$raw_csv <- file.path(path, "missing.csv")
+bad <- check_launch(cfg, generate_all_branches(cfg), path)
+stopifnot(bad$status[bad$check == "input"] == "fail")
 
-tmp <- tempfile("readiness_")
-dir.create(tmp)
-old_wd <- getwd()
-on.exit({ setwd(old_wd); unlink(tmp, recursive = TRUE, force = TRUE) }, add = TRUE)
-
-paths <- init_project_paths(tmp)
-writeLines("participant_id,cong,prev_cong,rt\np1,1,-1,500\n", file.path(tmp, "raw.csv"))
-writeLines("# parseable targets placeholder", file.path(tmp, "_targets.R"))
-dir.create(file.path(tmp, "functions"), recursive = TRUE, showWarnings = FALSE)
-dir.create(file.path(tmp, "rust", "src"), recursive = TRUE, showWarnings = FALSE)
-writeLines("data:\n  raw_csv: raw.csv\n", file.path(tmp, "pipeline.yaml"))
-writeLines("fn main() {}", file.path(tmp, "rust", "src", "main.rs"))
-writeLines("[package]\nname = 'process'\nversion = '0.1.0'\nedition = '2021'\n", file.path(tmp, "rust", "Cargo.toml"))
-writeLines("", file.path(tmp, "functions", "config.R"))
-writeLines("", file.path(tmp, "functions", "paths.R"))
-writeLines("", file.path(tmp, "functions", "rust_interop.R"))
-
-config <- list(
-  mode = "focused",
-  is_hpc = FALSE,
-  raw_csv = "raw.csv",
-  random_seed = 42,
-  sample_sizes = 1,
-  n_subsamples = 1L,
-  transformations = "no_log_rt",
-  outlier_methods = "none",
-  effect_conditions = c("present", "null_interaction"),
-  strip_methods = "shuffle",
-  rust_release = TRUE,
-  rust_threads = 1L,
-  writer_threads = 1L,
-  save_metadata = FALSE,
-  log_level = "info"
-)
-branches <- data.frame(
-  branch_id = c(
-    "1__1__no_log_rt__none__rmanova__present__none",
-    "1__1__no_log_rt__none__rmanova__null_interaction__shuffle"
-  ),
-  data_id = c(
-    "1__1__no_log_rt__none__present__none",
-    "1__1__no_log_rt__none__null_interaction__shuffle"
-  ),
-  effect_condition = c("present", "null_interaction"),
-  strip_method = c("none", "shuffle"),
-  stringsAsFactors = FALSE
-)
-write_processed_cache_signature(config, paths, branches, file.path(tmp, "raw.csv"))
-
-report <- build_pipeline_readiness_report(config, paths, branches, mode = "focused", check_dependencies = FALSE)
-check("report includes raw/config/targets/cache checks", all(c("raw_csv_exists", "branch_contract", "targets_script_parse", "processed_cache_signature") %in% report$check))
-check("raw CSV passes", report$status[report$check == "raw_csv_exists"] == "pass")
-check("missing processed files are warning not fatal", report$status[report$check == "processed_files"] == "warn")
-check("cache signature is current", report$status[report$check == "processed_cache_signature"] == "pass")
-
-out <- file.path(tmp, "outputs", "analysis", "readiness.csv")
-path <- write_pipeline_readiness_report(config, paths, branches, out, mode = "focused", check_dependencies = FALSE)
-check("readiness CSV is written", file.exists(path))
-
-cat("All pipeline readiness checks passed.\n")
+# A stale run may share upstream paths with a different controller.
+run <- file.path(path, "runs", "lost")
+dir.create(run, recursive = TRUE)
+keys <- c(input = "a", processed = "b")
+saveRDS(list(paths = list(run = run), keys = keys), file.path(run, "state.rds"))
+locks <- file.path(path, "cache", names(keys), keys, ".active")
+for (lock in locks) dir.create(lock, recursive = TRUE)
+writeLines(run, file.path(locks[1], "run"))
+writeLines("other", file.path(locks[2], "run"))
+run_checked(file.path(R.home("bin"), "Rscript"), c("--vanilla", "bin/archive_run_locks.R", run))
+stopifnot(file.exists(file.path(run, "archived-locks/input/run")), !dir.exists(locks[1]),
+          readLines(file.path(locks[2], "run")) == "other")
+cat("PASS launch preflight, canary, SLURM arrays and storage estimation\n")

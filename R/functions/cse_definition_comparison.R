@@ -48,11 +48,12 @@ build_cse_definition_long <- function(diagnostics_df) {
 }
 
 summarise_cse_definition_comparison <- function(diagnostics_df) {
+  finite_max <- function(x) if (any(is.finite(x))) max(x[is.finite(x)]) else NA_real_
   long <- build_cse_definition_long(diagnostics_df)
   location <- long |>
     dplyr::filter(.data$metric == "mean_cse") |>
     dplyr::select(dplyr::any_of(c("data_id", "effect_condition", "strip_method", "sample_size", "outlier", "transformation", "cse_value"))) |>
-    dplyr::rename(location_mean_cse = "cse_value")
+    dplyr::rename(draw_cse = "cse_value")
 
   join_cols <- intersect(
     c("data_id", "effect_condition", "strip_method", "sample_size", "outlier", "transformation"),
@@ -69,10 +70,10 @@ summarise_cse_definition_comparison <- function(diagnostics_df) {
     ) |>
     dplyr::summarise(
       n_branches = dplyr::n_distinct(.data$data_id),
-      location_mean_cse = mean(.data$location_mean_cse, na.rm = TRUE),
-      max_abs_location_cse = max(abs(.data$location_mean_cse), na.rm = TRUE),
-      max_abs_distributional_cse = max(.data$abs_cse_value[.data$definition_family == "distributional"], na.rm = TRUE),
-      max_abs_time_local_distributional_cse = max(.data$abs_cse_value[.data$definition_family == "time_local_distributional"], na.rm = TRUE),
+      location_mean_cse = mean(.data$draw_cse, na.rm = TRUE),
+      max_abs_location_cse = finite_max(abs(.data$draw_cse)),
+      max_abs_distributional_cse = finite_max(.data$abs_cse_value[.data$definition_family == "distributional"]),
+      max_abs_time_local_distributional_cse = finite_max(.data$abs_cse_value[.data$definition_family == "time_local_distributional"]),
       distribution_minus_location_abs = .data$max_abs_distributional_cse - .data$max_abs_location_cse,
       time_local_minus_location_abs = .data$max_abs_time_local_distributional_cse - .data$max_abs_location_cse,
       .groups = "drop"
@@ -80,10 +81,13 @@ summarise_cse_definition_comparison <- function(diagnostics_df) {
     dplyr::mutate(
       max_abs_distributional_cse = dplyr::if_else(is.infinite(.data$max_abs_distributional_cse), NA_real_, .data$max_abs_distributional_cse),
       max_abs_time_local_distributional_cse = dplyr::if_else(is.infinite(.data$max_abs_time_local_distributional_cse), NA_real_, .data$max_abs_time_local_distributional_cse),
+      location_limit = ifelse(transformation == "log_rt", log1p(.01), 5),
+      distribution_limit = ifelse(transformation == "log_rt", log1p(.02), 10),
       distributional_flag = dplyr::case_when(
+        !is.finite(.data$location_mean_cse) ~ "missing_location",
         is.na(.data$max_abs_distributional_cse) ~ "missing_distributional_metrics",
-        .data$max_abs_distributional_cse > 10 & abs(.data$location_mean_cse) <= 5 ~ "distributional_residual_without_location_cse",
-        .data$max_abs_distributional_cse <= 10 & abs(.data$location_mean_cse) <= 5 ~ "location_and_distributional_near_zero",
+        .data$max_abs_distributional_cse > distribution_limit & abs(.data$location_mean_cse) <= location_limit ~ "distributional_residual_without_location_cse",
+        .data$max_abs_distributional_cse <= distribution_limit & abs(.data$location_mean_cse) <= location_limit ~ "location_and_distributional_near_zero",
         TRUE ~ "location_cse_present"
       )
     )

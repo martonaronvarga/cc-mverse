@@ -42,33 +42,3 @@ split_branch_specs <- function(branch_specs, config) {
 
   unname(out)
 }
-
-filter_missing_branch_chunks <- function(branch_chunks, paths, overwrite = FALSE) {
-  if (isTRUE(overwrite)) return(branch_chunks)
-  missing <- Filter(function(chunk) {
-    chunk_id <- as.integer(unique(chunk$chunk_id))
-    !file.exists(result_path_for_chunk(paths, chunk_id))
-  }, branch_chunks)
-  log_pipeline(
-    logger::INFO,
-    "Model chunks pending: {length(missing)} missing / {length(branch_chunks)} total"
-  )
-  unname(missing)
-}
-
-write_branch_chunk_manifest <- function(branch_chunks, paths) {
-  manifest <- purrr::map_dfr(branch_chunks, function(chunk) {
-    tibble::tibble(
-      chunk_id = as.integer(unique(chunk$chunk_id)),
-      n_branches = nrow(chunk),
-      first_idx = min(chunk$idx),
-      last_idx = max(chunk$idx),
-      result_path = result_path_for_chunk(paths, unique(chunk$chunk_id))
-    )
-  })
-
-  out <- file.path(paths$outputs, "model_branch_chunks.csv")
-  dir.create(dirname(out), recursive = TRUE, showWarnings = FALSE)
-  readr::write_csv(manifest, out)
-  normalizePath(out, winslash = "/", mustWork = TRUE)
-}

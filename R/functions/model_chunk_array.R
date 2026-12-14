@@ -1,137 +1,141 @@
-# R/functions/model_chunk_array.R - submit model chunks as a SLURM array
-
-compress_integer_ranges <- function(ids) {
-  ids <- sort(unique(as.integer(ids)))
-  if (!length(ids)) return("")
-  breaks <- c(TRUE, diff(ids) != 1L)
-  starts <- ids[breaks]
-  ends <- c(ids[which(breaks)[-1L] - 1L], ids[length(ids)])
-  paste(ifelse(starts == ends, starts, paste0(starts, "-", ends)), collapse = ",")
-}
-
-format_slurm_minutes <- function(minutes) {
-  minutes <- as.integer(minutes)
-  days <- minutes %/% 1440L
-  rem <- minutes %% 1440L
-  hours <- rem %/% 60L
-  mins <- rem %% 60L
-  if (days > 0L) sprintf("%d-%02d:%02d:00", days, hours, mins) else sprintf("%02d:%02d:00", hours, mins)
-}
-
-chunk_result_paths <- function(branch_chunks, paths) {
-  vapply(branch_chunks, function(chunk) {
-    result_path_for_chunk(paths, unique(chunk$chunk_id))
-  }, character(1))
-}
-
-missing_chunk_ids <- function(branch_chunks, paths, overwrite = FALSE) {
-  ids <- vapply(branch_chunks, function(chunk) as.integer(unique(chunk$chunk_id)), integer(1))
-  if (isTRUE(overwrite)) return(ids)
-  paths_out <- chunk_result_paths(branch_chunks, paths)
-  ids[!file.exists(paths_out)]
-}
-
-submit_model_chunk_array <- function(chunk_ids, paths, config) {
-  if (!length(chunk_ids)) return(NA_character_)
-  chunk_ids <- sort(unique(as.integer(chunk_ids)))
-  concurrency <- as.integer(config$n_workers %||% 100L)
-  if (is.na(concurrency) || concurrency < 1L) concurrency <- 100L
-
-  slurm <- config$slurm
-  worker <- slurm$worker
-  script <- file.path(paths$root, "slurm_fit_model_chunk_array.sh")
-  if (!file.exists(script)) stop("Missing SLURM array script: ", script)
-
-  dir.create(paths$config_objects, recursive = TRUE, showWarnings = FALSE)
-  id_file <- tempfile(
-    pattern = "model_chunk_array_ids_",
-    tmpdir = paths$config_objects,
-    fileext = ".txt"
-  )
-  writeLines(as.character(chunk_ids), id_file)
-
-  args <- c(
-    "--parsable",
-    "--job-name=model_chunk",
-    paste0("--array=1-", length(chunk_ids), "%", concurrency),
-    paste0("--output=", file.path(paths$logs, "model_chunk_%A_%a.out")),
-    paste0("--error=", file.path(paths$logs, "model_chunk_%A_%a.err")),
-    paste0("--partition=", slurm$partition),
-    paste0("--cpus-per-task=", worker$cpus),
-    paste0("--mem=", worker$mem_gb, "G"),
-    paste0("--time=", format_slurm_minutes(worker$time_min)),
-    paste0("--export=ALL,MODEL_CHUNK_ID_FILE=", normalizePath(id_file, winslash = "/", mustWork = TRUE)),
-    script
-  )
-
-  old <- getwd()
-  on.exit(setwd(old), add = TRUE)
-  setwd(paths$root)
-  out <- system2("sbatch", args, stdout = TRUE, stderr = TRUE)
-  status <- attr(out, "status") %||% 0L
-  if (!identical(as.integer(status), 0L)) {
-    stop("sbatch failed: ", paste(out, collapse = "\n"))
+validate_slurm <- function(cfg) {
+  positive <- function(value, name) {
+    if (length(value) != 1L || !is.numeric(value) || !is.finite(value) ||
+        value < 1 || value > .Machine$integer.max || value != floor(value))
+      stop("Expected a positive integer for slurm.", name)
   }
-  job_id <- sub(";.*$", "", trimws(out[[1]]))
-  log_pipeline(logger::INFO, "Submitted model chunk SLURM array job {job_id} for {length(chunk_ids)} chunk(s), concurrency={concurrency}, id_file={id_file}")
-  job_id
+  positive(cfg$slurm$array_limit %||% 999L, "array_limit")
+  for (stage in c("controller", "rust", "worker"))
+    for (field in c("cpus", "mem_gb", "time_min"))
+      positive(cfg$slurm[[stage]][[field]], paste(stage, field, sep = "."))
+  invisible(TRUE)
 }
 
-slurm_job_running <- function(job_id) {
-  out <- suppressWarnings(system2("squeue", c("-h", "-j", job_id), stdout = TRUE, stderr = FALSE))
-  length(out) > 0L
+# Each array restarts at 1. Its offset points into the run's pending jobs,
+# which may be sparse after a restart.
+array_waves <- function(cfg, jobs) {
+  limit <- cfg$slurm$array_limit %||% 999L
+  offset <- seq.int(0L, jobs - 1L, by = limit)
+  data.frame(offset, tasks = pmin(limit, jobs - offset))
 }
 
-split_chunk_id_batches <- function(ids, batch_size = 1000L) {
-  ids <- sort(unique(as.integer(ids)))
-  if (!length(ids)) return(list())
-  batch_size <- max(1L, as.integer(batch_size))
-  split(ids, ceiling(seq_along(ids) / batch_size))
+slurm_args <- function(cfg, stage, n = NULL) {
+  resources <- cfg$slurm[[stage]]
+  partition <- cfg$slurm$partition
+  c("--wait", "--parsable", paste0("--job-name=cse-", stage),
+    if (nzchar(partition)) paste0("--partition=", partition),
+    paste0("--cpus-per-task=", resources$cpus), paste0("--mem=", resources$mem_gb, "G"),
+    paste0("--time=", resources$time_min),
+    if (!is.null(n)) paste0("--array=1-", n, "%", min(n, cfg$n_workers)))
 }
 
-run_model_chunks_slurm_array <- function(branch_chunks, paths, config, poll_seconds = 30L) {
-  expected <- chunk_result_paths(branch_chunks, paths)
-  pending <- missing_chunk_ids(branch_chunks, paths, overwrite = config$overwrite_results)
+# Group by dataset first. Small runs checkpoint every dataset. Large runs
+# bundle up to five to limit filesystem metadata and controller overhead.
+checkpoint_width <- function(n) min(5L, ceiling(n / 1000))
 
-  log_pipeline(
-    logger::INFO,
-    "Model chunks pending before SLURM array: {length(pending)} missing / {length(branch_chunks)} total"
-  )
+model_chunk_ids <- function(branches) {
+  ids <- unique(branches$data_id)
+  ceiling(match(branches$data_id, ids) / checkpoint_width(length(ids)))
+}
 
-  if (!length(pending)) return(normalizePath(expected, winslash = "/", mustWork = TRUE))
+# Worker batch size is independent of the persistent checkpoint layout.
+worker_batches <- function(indices, size, width, models, workers = 1L) {
+  per_job <- max(1L, floor(size / (width * models)))
+  per_job <- min(per_job, max(1L, ceiling(length(indices) / workers)))
+  unname(split(unname(indices), ceiling(seq_along(indices) / per_job)))
+}
 
-  if (!isTRUE(config$is_hpc)) {
-    for (chunk_id in pending) {
-      fit_and_save_branch_chunk(branch_chunks[[chunk_id]], paths, config)
-    }
-    return(normalizePath(expected, winslash = "/", mustWork = TRUE))
+show_submission_plan <- function(cfg, n) {
+  datasets <- n / length(cfg$models)
+  width <- checkpoint_width(datasets)
+  jobs <- worker_batches(seq_len(ceiling(datasets / width)), cfg$model_chunk_size, width, length(cfg$models))
+  for (stage in c("controller", "rust")) {
+    cat("sbatch", slurm_args(cfg, stage), "slurm_fit_model_chunk_array.sh RUN", stage, "\n")
   }
+  if (isTRUE(cfg$prepare_only)) return(invisible(NULL))
+  waves <- array_waves(cfg, length(jobs))
+  cat(length(jobs), "worker tasks in", nrow(waves),
+      if (nrow(waves) == 1L) "array" else "successive arrays", "on an empty cache\n")
+  for (i in seq_len(nrow(waves)))
+    cat("sbatch", slurm_args(cfg, "worker", waves$tasks[i]),
+        "slurm_fit_model_chunk_array.sh RUN worker", waves$offset[i], "\n")
+}
 
-  batches <- split_chunk_id_batches(pending, batch_size = config$slurm$array_batch_size %||% 1000L)
-  for (batch_index in seq_along(batches)) {
-    batch <- batches[[batch_index]]
-    batch_expected <- vapply(batch, function(chunk_id) result_path_for_chunk(paths, chunk_id), character(1))
-    log_pipeline(logger::INFO, "Submitting model chunk array batch {batch_index}/{length(batches)}: {length(batch)} chunk(s)")
-    job_id <- submit_model_chunk_array(batch, paths, config)
-    Sys.sleep(2)
-    repeat {
-      missing <- batch_expected[!file.exists(batch_expected)]
-      if (!length(missing)) break
-      if (!slurm_job_running(job_id)) {
-        Sys.sleep(as.integer(config$slurm$array_finish_grace_seconds %||% 120L))
-        missing <- batch_expected[!file.exists(batch_expected)]
-        if (!length(missing)) break
-        stop(
-          "Model chunk array job ", job_id, " finished but ", length(missing),
-          " result file(s) are still missing in batch ", batch_index,
-          ". First missing: ", missing[[1]]
-        )
+submit_job <- function(state, stage, tasks = NULL, offset = NULL) {
+  args <- c(slurm_args(state$config, stage, tasks),
+            paste0("--output=", state$paths$run, "/", stage, "-%A-%a.log"),
+            "slurm_fit_model_chunk_array.sh", state$paths$run, stage, offset)
+  run_checked("sbatch", args)
+}
+
+chunk_file <- function(state, index) file.path(state$paths$models, sprintf("chunk-%06d.parquet", index))
+
+validate_chunk <- function(path, expected) {
+  ids <- arrow::read_parquet(path, col_select = "branch_id")$branch_id
+  if (anyDuplicated(ids) || !setequal(ids, expected)) stop("Wrong membership in ", path)
+  invisible(TRUE)
+}
+
+fit_chunk <- function(state, chunk) {
+  path <- chunk_file(state, unique(chunk$chunk_id))
+  rows <- lapply(split(chunk, chunk$data_id), function(group) {
+    data <- arrow::read_parquet(file.path(state$paths$processed, paste0("processed__", group$data_id[1], ".parquet")))
+    fit_data_group(data, group, state$config)
+  })
+  write_results_parquet_atomic(bind_rows(rows), path)
+  validate_chunk(path, chunk$branch_id)
+  write_record(path, paste0(path, ".complete"))
+}
+
+parallel_jobs <- function(jobs, worker, n) {
+  if (!length(jobs)) return(list())
+  # Load shared libraries once before forking.
+  arrow::set_cpu_count(1L)
+  if (n <= 1L || length(jobs) == 1L) return(lapply(jobs, worker))
+  results <- parallel::mclapply(jobs, worker, mc.cores = min(n, length(jobs)))
+  if (any(vapply(results, function(x) is.null(x) || inherits(x, "try-error"), logical(1)))) {
+    stop("Worker failed ", paste(head(Filter(function(x) inherits(x, "try-error"), results), 1)))
+  }
+  results
+}
+
+fit_chunks <- function(state, branches, processed, preverified = FALSE) {
+  stopifnot(length(processed) == n_distinct(branches$data_id))
+  cfg <- state$config
+  branches$chunk_id <- model_chunk_ids(branches)
+  files <- chunk_file(state, seq_len(max(branches$chunk_id)))
+  # Only the locked controller can rely on preflight's verified receipts.
+  receipts <- paste0(files, ".complete")
+  complete <- if (preverified) file.exists(receipts) else
+    vapply(files, function(path) verified(path, paste0(path, ".complete")), logical(1))
+  pending <- which(!complete)
+  message(length(pending), " of ", length(files), " chunks pending")
+  if (length(pending)) {
+    rows <- split(seq_len(nrow(branches)), branches$chunk_id)
+    jobs <- worker_batches(pending, cfg$model_chunk_size, checkpoint_width(length(processed)),
+                           length(cfg$models), if (cfg$is_hpc) 1L else cfg$n_workers)
+    if (cfg$is_hpc) {
+      dir.create(file.path(state$paths$run, "chunks"), showWarnings = FALSE)
+      for (j in seq_along(jobs)) {
+        indices <- unlist(rows[jobs[[j]]], use.names = FALSE)
+        saveRDS(branches[indices, ], file.path(state$paths$run, "chunks", paste0(j, ".rds")))
       }
-      log_pipeline(logger::INFO, "Waiting for model chunk array {job_id}: {length(missing)} file(s) still missing in batch {batch_index}/{length(batches)}")
-      Sys.sleep(poll_seconds)
+      saveRDS(jobs, file.path(state$paths$run, "pending.rds"))
+      waves <- array_waves(cfg, length(jobs))
+      for (i in seq_len(nrow(waves))) {
+        message("Submitting worker array ", i, " of ", nrow(waves))
+        submit_job(state, "worker", waves$tasks[i], waves$offset[i])
+        ids <- unlist(jobs[waves$offset[i] + seq_len(waves$tasks[i])], use.names = FALSE)
+        if (!all(file.exists(receipts[ids]))) stop("Worker array did not finish its checkpoints")
+      }
+    } else {
+      parallel_jobs(jobs, function(job) {
+        for (i in job) fit_chunk(state, branches[rows[[i]], ])
+        TRUE
+      }, cfg$n_workers)
     }
-    log_pipeline(logger::INFO, "Model chunk SLURM array {job_id} completed batch {batch_index}/{length(batches)}")
+    for (path in files[pending]) stopifnot(verified(path, paste0(path, ".complete")))
   }
-
-  normalizePath(expected, winslash = "/", mustWork = TRUE)
+  stopifnot(setequal(files, list.files(state$paths$models, "[.]parquet$", full.names = TRUE)))
+  files
 }

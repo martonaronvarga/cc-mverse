@@ -1,5 +1,3 @@
-use assert_cmd::cargo::CommandCargoExt;
-use assert_cmd::prelude::*;
 use polars::prelude::*;
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -16,7 +14,7 @@ fn qmap5_runs_and_adjusts_rts_with_preserved_schema_and_row_count() {
         .join("fixtures")
         .join("small_input.csv");
 
-    let mut cmd = std::process::Command::cargo_bin("process").expect("find process binary");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_process"));
     cmd.arg("--input")
         .arg(&input)
         .arg("--output-dir")
@@ -42,7 +40,7 @@ fn qmap5_runs_and_adjusts_rts_with_preserved_schema_and_row_count() {
     );
 
     // Find the one output parquet for additive_qmap
-    let mut candidates: Vec<_> = std::fs::read_dir(output_dir)
+    let candidates: Vec<_> = std::fs::read_dir(output_dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -65,16 +63,16 @@ fn qmap5_runs_and_adjusts_rts_with_preserved_schema_and_row_count() {
         .unwrap()
         .finish()
         .unwrap();
-    df_in = df_in
-        .lazy()
-        .with_columns([
-            col("participant_id").cast(DataType::String),
-            col("cong").cast(DataType::String),
-            col("prev_cong").cast(DataType::String),
-            col("rt").cast(DataType::Float64),
-        ])
-        .collect()
-        .unwrap();
+    for name in ["participant_id", "cong", "prev_cong", "rt"] {
+        let dtype = if name == "rt" {
+            DataType::Float64
+        } else {
+            DataType::String
+        };
+        df_in
+            .with_column(df_in.column(name).unwrap().cast(&dtype).unwrap())
+            .unwrap();
+    }
     let file = std::fs::File::open(&candidates[0]).expect("open parquet");
     let df_out = ParquetReader::new(file).finish().expect("read parquet");
 

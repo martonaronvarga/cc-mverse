@@ -1,0 +1,6 @@
+strip_method,pairs,unequal_rows,median_abs_difference,max_abs_difference
+"additive_qmap",1100,1100,2928.5,22964
+"additive_qmap_trial_bin",1100,1100,2820.5,18248
+"local_mean_residual",1100,1100,2937,17608
+"local_median_residual",1100,1100,2883.5,16479
+"shuffle",1100,1100,2806.5,16052

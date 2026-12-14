@@ -1,6 +1,6 @@
 # R/functions/packages.R
 # Package loading and options configuration
-# Single source of truth for all dependencies
+# Legacy utilities use this list. The launcher checks pipeline_packages in runtime.R.
 
 # Core packages (loaded once, before pipeline)
 `%>%` <- magrittr::`%>%`
@@ -49,23 +49,7 @@ load_all_packages <- function() {
   missing <- setdiff(packages_core, rownames(installed.packages()))
 
   if (length(missing) > 0) {
-    log_pipeline(logger::WARN, "Installing missing packages: {paste(missing, collapse=', ')}")
-
-    templib <- tempfile("rpkgs_")
-    dir.create(templib)
-
-    old_libpaths <- .libPaths()
-    .libPaths(c(templib, old_libpaths))
-
-    on.exit(
-      {
-        .libPaths(old_libpaths)
-        unlink(templib, recursive = TRUE)
-      },
-      add = FALSE
-    )
-
-    install.packages(missing, lib = templib, repos = "https://cran.r-project.org")
+    stop("Missing R packages ", paste(missing, collapse = ", "))
   }
 
   options(tidyverse.quiet = TRUE)

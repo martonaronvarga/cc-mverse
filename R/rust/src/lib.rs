@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
 use tracing::{debug, info};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -141,6 +142,84 @@ pub struct BranchPipeline {
     pub config: BranchConfig,
 }
 
+/// All cutoffs for one sampled effect use the same raw RT distribution.
+/// Rayon workers share these summaries only for the lifetime of that sample.
+pub struct OutlierFilter<'a> {
+    data: &'a DataFrame,
+    moments: OnceLock<(f64, f64)>,
+    robust: OnceLock<(f64, f64)>,
+}
+
+impl<'a> OutlierFilter<'a> {
+    pub fn new(data: &'a DataFrame) -> Self {
+        Self {
+            data,
+            moments: OnceLock::new(),
+            robust: OnceLock::new(),
+        }
+    }
+
+    pub fn filter(&self, method: OutlierMethod) -> Result<DataFrame> {
+        let rt = self.data.column("rt")?.f64()?;
+        let (min, max) = match method {
+            OutlierMethod::None => return Ok(self.data.clone()),
+            OutlierMethod::Range { min, max } => (min, max),
+            OutlierMethod::Sd(k) => {
+                let &(mean, sd) = self.moments.get_or_init(|| sample_moments(rt));
+                (mean - k * sd, mean + k * sd)
+            }
+            OutlierMethod::Mad(k) => {
+                if rt.len() == rt.null_count() {
+                    return Ok(self.data.clone());
+                }
+                let &(median, mad) = self.robust.get_or_init(|| {
+                    let mut values: Vec<_> = rt.into_iter().flatten().collect();
+                    let center = median(&mut values);
+                    for value in &mut values {
+                        *value = (*value - center).abs();
+                    }
+                    (center, median(&mut values))
+                });
+                (median - k * mad, median + k * mad)
+            }
+        };
+        let mask: BooleanChunked = rt
+            .into_iter()
+            .map(|value| value.is_some_and(|x| x >= min && x <= max))
+            .collect();
+        Ok(self.data.filter(&mask)?)
+    }
+}
+
+fn sample_moments(rt: &Float64Chunked) -> (f64, f64) {
+    // Keep Welford's update order and the sample variance denominator.
+    let mut count = 0u64;
+    let mut mean = 0.0;
+    let mut m2 = 0.0;
+    for value in rt.into_iter().flatten() {
+        count += 1;
+        let delta = value - mean;
+        mean += delta / count as f64;
+        m2 += delta * (value - mean);
+    }
+    let sd = if count > 1 {
+        (m2 / (count - 1) as f64).sqrt()
+    } else {
+        0.0
+    };
+    (mean, sd)
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    let n = values.len();
+    let (left, mid, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
+    if n.is_multiple_of(2) {
+        (left.iter().copied().max_by(f64::total_cmp).unwrap() + *mid) / 2.0
+    } else {
+        *mid
+    }
+}
+
 impl BranchPipeline {
     pub fn new(config: BranchConfig) -> Self {
         BranchPipeline { config }
@@ -227,36 +306,37 @@ impl BranchPipeline {
         Ok((data, result))
     }
 
-    // fn branch_id_string(&self, strip_label: &str) -> String {
-    //     format!(
-    //         "{}__{}__{}__{}__{}",
-    //         self.config.sample_size,
-    //         self.config.transformation,
-    //         self.config.outlier_method.as_string(),
-    //         self.config.effect_condition,
-    //         strip_label,
-    //     )
-    // }
-
     pub fn sample_data(&self, data: &DataFrame) -> Result<DataFrame> {
-        if (self.config.sample_size - 1.0).abs() < 1e-6 {
-            return Ok(data.clone());
-        }
+        let roster = Self::roster(data)?;
+        Self::select_ids(data, &self.sample_ids(&roster))
+    }
 
-        let pid_col = data.column("participant_id")?.str()?;
-        let unique_pids: Vec<String> = pid_col
+    pub fn roster(data: &DataFrame) -> Result<Vec<String>> {
+        let mut ids: Vec<_> = data
+            .column("participant_id")?
+            .str()?
             .unique()?
             .into_no_null_iter()
-            .map(|s| s.to_string())
+            .map(str::to_owned)
             .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
 
+    pub fn sample_ids(&self, unique_pids: &[String]) -> Vec<String> {
         let n_keep = ((unique_pids.len() as f64) * self.config.sample_size).ceil() as usize;
         let seed = self.config.sampling_seed();
         let mut rng = StdRng::seed_from_u64(seed);
 
-        let mut selected = unique_pids;
+        let mut selected = unique_pids.to_vec();
         selected.shuffle(&mut rng);
         selected.truncate(n_keep);
+        selected.sort_unstable();
+        selected
+    }
+
+    pub fn select_ids(data: &DataFrame, selected: &[String]) -> Result<DataFrame> {
+        let pid_col = data.column("participant_id")?.str()?;
 
         // Use a HashSet<&str> to avoid per-row String allocation
         use ahash::AHashSet;
@@ -271,6 +351,14 @@ impl BranchPipeline {
     }
 
     pub fn apply_transformation(&self, mut data: DataFrame) -> Result<DataFrame> {
+        let values = data.column("rt")?.f64()?;
+        if values.null_count() > 0
+            || values
+                .into_no_null_iter()
+                .any(|x| !x.is_finite() || x <= 0.0)
+        {
+            return Err(anyhow!("Invalid raw RT before transformation"));
+        }
         match self.config.transformation {
             Transformation::LogRt => {
                 let rt = data.column("rt")?.f64()?;
@@ -284,94 +372,7 @@ impl BranchPipeline {
     }
 
     pub fn filter_outliers(&self, data: DataFrame) -> Result<DataFrame> {
-        match self.config.outlier_method {
-            OutlierMethod::None => Ok(data),
-            OutlierMethod::Sd(threshold) => self.filter_sd(data, threshold),
-            OutlierMethod::Mad(threshold) => self.filter_mad(data, threshold),
-            OutlierMethod::Range { min, max } => self.filter_range(data, min, max),
-        }
-    }
-
-    fn filter_sd(&self, data: DataFrame, threshold: f64) -> Result<DataFrame> {
-        let rt = data.column("rt")?.f64()?;
-
-        // Welford's single-pass mean + variance
-        let mut count = 0u64;
-        let mut mean = 0.0f64;
-        let mut m2 = 0.0f64;
-        for val in rt.into_iter().flatten() {
-            count += 1;
-            let delta = val - mean;
-            mean += delta / count as f64;
-            let delta2 = val - mean;
-            m2 += delta * delta2;
-        }
-        let std = if count > 1 {
-            (m2 / (count - 1) as f64).sqrt()
-        } else {
-            0.0
-        };
-
-        let lower = mean - threshold * std;
-        let upper = mean + threshold * std;
-
-        let mask: BooleanChunked = rt
-            .into_iter()
-            .map(|opt_v| opt_v.map(|v| v >= lower && v <= upper).unwrap_or(false))
-            .collect();
-
-        data.filter(&mask).map_err(Into::into)
-    }
-
-    fn filter_mad(&self, data: DataFrame, threshold: f64) -> Result<DataFrame> {
-        let rt = data.column("rt")?.f64()?;
-        let values: Vec<_> = rt.into_iter().flatten().collect();
-
-        if values.is_empty() {
-            return Ok(data);
-        }
-
-        let mut sorted = values.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median = if sorted.len() % 2 == 0 {
-            (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2.0
-        } else {
-            sorted[sorted.len() / 2]
-        };
-
-        let deviations: Vec<_> = values.iter().map(|x| (x - median).abs()).collect();
-        let mut sorted_dev = deviations.clone();
-        sorted_dev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let mad = if sorted_dev.len() % 2 == 0 {
-            (sorted_dev[sorted_dev.len() / 2 - 1] + sorted_dev[sorted_dev.len() / 2]) / 2.0
-        } else {
-            sorted_dev[sorted_dev.len() / 2]
-        };
-
-        let lower = median - threshold * mad;
-        let upper = median + threshold * mad;
-
-        debug!(median, mad, lower, upper, "MAD filtering");
-
-        let mask: BooleanChunked = rt
-            .into_iter()
-            .map(|opt_v| opt_v.map(|v| v >= lower && v <= upper).unwrap_or(false))
-            .collect();
-
-        Ok(data.filter(&mask)?)
-    }
-
-    fn filter_range(&self, data: DataFrame, min: f64, max: f64) -> Result<DataFrame> {
-        let mask = data
-            .column("rt")?
-            .f64()?
-            .into_iter()
-            .map(|opt_v| opt_v.map(|v| v >= min && v <= max).unwrap_or(false))
-            .collect();
-
-        debug!(min, max, "Range filtering");
-
-        Ok(data.filter(&mask)?)
+        OutlierFilter::new(&data).filter(self.config.outlier_method)
     }
 
     pub fn apply_effect_condition(&self, data: DataFrame) -> Result<DataFrame> {
@@ -419,64 +420,6 @@ impl BranchPipeline {
         }
     }
 }
-
-// ============================================================================
-// BATCH PROCESSING
-// ============================================================================
-
-// pub struct BatchProcessor {
-//     configs: Vec<BranchConfig>,
-// }
-
-// impl BatchProcessor {
-//     pub fn new(configs: Vec<BranchConfig>) -> Self {
-//         BatchProcessor { configs }
-//     }
-
-// Process all branches in parallel
-// pub fn process_all(&self, data: &DataFrame) -> Vec<(DataFrame, ProcessingResult)> {
-//     info!(
-//         n_branches = self.configs.len(),
-//         "Starting parallel batch processing"
-//     );
-
-//     self.configs
-//         .par_iter()
-//         .map(|config| {
-//             let pipeline = BranchPipeline::new(*config);
-//             match pipeline.process(data) {
-//                 Ok(result) => result,
-//                 Err(e) => {
-//                     warn!(error = ?e, config = ?config, "Branch processing failed");
-//                     let mut result_data = data.clone();
-//                     if let Ok(col) = data.column("rt") {
-//                         result_data = result_data.filter(&col.is_null()).unwrap_or_default();
-//                     }
-//                     (
-//                         result_data,
-//                         ProcessingResult {
-//                             branch_id: pipeline.data_id(),
-//                             data_id: pipeline.data_id(),
-//                             sample_size: config.sample_size,
-//                             subsample_id: config.subsample_id,
-//                             transformation: config.transformation.to_string(),
-//                             outlier_method: config.outlier_method.as_string(),
-//                             effect_condition: config.effect_condition.to_string(),
-//                             strip_method: config.strip_method.to_string(),
-//                             n_rows_input: data.height(),
-//                             n_rows_output: 0,
-//                             n_rows_removed: data.height(),
-//                             processing_time_ms: 0,
-//                             success: false,
-//                             error_message: Some(e.to_string()),
-//                         },
-//                     )
-//                 }
-//             }
-//         })
-//         .collect()
-// }
-// }
 
 use std::str::FromStr;
 
@@ -585,23 +528,28 @@ fn stable_group_seed(seed: u64, pid: &str, cong: &str) -> u64 {
 pub fn shuffle_null(df: DataFrame, scale_col: &str, seed: u64) -> Result<DataFrame> {
     info!("Applying shuffle null on column: {}", scale_col);
 
-    let shuffled = df.group_by(["participant_id", "cong"])?.apply(|mut g| {
-        let pid = g.column("participant_id")?.str()?.get(0).ok_or_else(|| {
-            PolarsError::ComputeError("empty participant_id group during shuffle".into())
-        })?;
-        let cong =
-            g.column("cong")?.str()?.get(0).ok_or_else(|| {
-                PolarsError::ComputeError("empty cong group during shuffle".into())
-            })?;
-        let mut rng = StdRng::seed_from_u64(stable_group_seed(seed, pid, cong));
-
-        let col = g.column(scale_col)?.clone();
-        let mut vals: Vec<f64> = col.f64()?.into_no_null_iter().collect();
-        vals.shuffle(&mut rng);
-        g.replace("rt", Series::from_vec("rt".into(), vals))?;
-        Ok(g)
-    })?;
-
+    let mut groups = HashMap::<_, Vec<usize>>::new();
+    let ids = df.column("participant_id")?.str()?;
+    let labels = df.column("cong")?.str()?;
+    let mut values: Vec<_> = df.column(scale_col)?.f64()?.into_no_null_iter().collect();
+    anyhow::ensure!(values.len() == df.height(), "Missing RT");
+    for i in 0..df.height() {
+        let key = ids
+            .get(i)
+            .zip(labels.get(i))
+            .ok_or_else(|| anyhow!("Missing shuffle key"))?;
+        groups.entry(key).or_default().push(i);
+    }
+    for ((id, label), indices) in groups {
+        let mut rng = StdRng::seed_from_u64(stable_group_seed(seed, id, label));
+        let mut draw: Vec<_> = indices.iter().map(|&i| values[i]).collect();
+        draw.shuffle(&mut rng);
+        for (i, x) in indices.into_iter().zip(draw) {
+            values[i] = x;
+        }
+    }
+    let mut shuffled = df;
+    shuffled.replace("rt", Series::from_vec("rt".into(), values))?;
     info!("Shuffle complete: {} rows", shuffled.height());
     Ok(shuffled)
 }
@@ -610,6 +558,27 @@ pub struct QuantileMapParams {
     pub scale_col: String, // e.g., "rt"
     pub kappa: f64,
     pub ngrid: usize,
+}
+
+/// Equal-weight least squares projection by pooling adjacent violating blocks.
+fn isotonic(values: impl Iterator<Item = f64>) -> Vec<f64> {
+    let mut blocks: Vec<(f64, usize)> = Vec::new();
+    for mut mean in values {
+        let mut n = 1;
+        while let Some(&(prev, k)) = blocks.last() {
+            if prev <= mean {
+                break;
+            }
+            blocks.pop();
+            mean = (prev * k as f64 + mean * n as f64) / (k + n) as f64;
+            n += k;
+        }
+        blocks.push((mean, n));
+    }
+    blocks
+        .into_iter()
+        .flat_map(|(x, n)| std::iter::repeat_n(x, n))
+        .collect()
 }
 
 pub fn quantile_map_once(df: DataFrame, params: QuantileMapParams) -> Result<DataFrame> {
@@ -639,6 +608,19 @@ pub fn quantile_map_once(df: DataFrame, params: QuantileMapParams) -> Result<Dat
         }
     }
 
+    for name in [scale, "cong", "prev_cong", "participant_id"] {
+        anyhow::ensure!(
+            df.column(name)?.null_count() == 0,
+            "Missing {name} in quantile mapping"
+        );
+    }
+    anyhow::ensure!(
+        df.column(scale)?
+            .f64()?
+            .into_no_null_iter()
+            .all(f64::is_finite),
+        "Non-finite response"
+    );
     // Create taus grid in [0,1]
     let taus: Vec<f64> = (0..ngrid)
         .map(|i| i as f64 / (ngrid as f64 - 1.0))
@@ -791,15 +773,16 @@ pub fn quantile_map_once(df: DataFrame, params: QuantileMapParams) -> Result<Dat
                 }
             }
 
-            // Interpolate the additive row + column - grand quantile structure per row.
-            let mut out: Vec<PerRowOut> = Vec::with_capacity(sub_rows.len());
-            for (i, r) in sub_rows.iter().enumerate() {
-                let tau = tau_per_row[i];
-                let q_row_tau = interp(&taus, row_curves.get(&r.cong).unwrap(), tau);
-                let q_col_tau = interp(&taus, col_curves.get(&r.prev).unwrap(), tau);
-                let q_grand_tau = interp(&taus, &grand_curve, tau);
-                let lrt_adj = q_row_tau + q_col_tau - q_grand_tau;
-
+            // A difference of increasing quantile curves need not be increasing.
+            let mut curves = HashMap::new();
+            for key in cell_groups.keys() {
+                let grid = (0..taus.len())
+                    .map(|i| row_curves[&key.0][i] + col_curves[&key.1][i] - grand_curve[i]);
+                curves.insert(key, isotonic(grid));
+            }
+            let mut out = Vec::with_capacity(sub_rows.len());
+            for (r, tau) in sub_rows.iter().zip(tau_per_row) {
+                let lrt_adj = interp(&taus, &curves[&(r.cong.clone(), r.prev.clone())], tau);
                 out.push(PerRowOut {
                     idx: r.idx,
                     lrt_adj,

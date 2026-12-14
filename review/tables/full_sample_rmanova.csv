@@ -1,0 +1,13 @@
+strip_method,transformation,n_obs,n_participants,mean_cse,main_t_stat,main_p_value,nullification_verdict
+"additive_qmap","log_rt",728299,1701,-0.00056336810557091,32.1460714876324,1.67705532434426e-08,"interpretable_nullifier"
+"additive_qmap","no_log_rt",728299,1701,-0.0186161333748367,0.294366016262853,0.58750728979365,"interpretable_nullifier"
+"additive_qmap_trial_bin","log_rt",728242,1701,-0.00096408159082453,12.0951679307611,0.000518256930404694,"interpretable_nullifier"
+"additive_qmap_trial_bin","no_log_rt",728242,1701,-0.0866967064927413,0.186231910881708,0.666126166543142,"interpretable_nullifier"
+"local_mean_residual","log_rt",728307,1701,0.00022075597294465,0.193014399792151,0.660475348694429,"interpretable_nullifier"
+"local_mean_residual","no_log_rt",728307,1701,-0.10057840816078,0.338462580942935,0.56079513181585,"interpretable_nullifier"
+"local_median_residual","log_rt",728307,1701,0.00134052378166183,2.02013094189837,0.155409164625245,"interpretable_nullifier"
+"local_median_residual","no_log_rt",728307,1701,0.598475332589438,0.457248807083953,0.499004543620086,"interpretable_nullifier"
+"none","log_rt",728309,1701,-0.0257132693898586,398.5615450222,7.84174258048704e-80,"reference_present"
+"none","no_log_rt",728309,1701,-17.1799601886066,218.449357896908,1.3498409535726e-46,"reference_present"
+"shuffle","log_rt",728309,1701,0.00023472903571675,0.0332948668084226,0.855236585170003,"fails_preservation_gates"
+"shuffle","no_log_rt",728309,1701,-0.11675681485134,0.00875891988057074,0.925446595850535,"fails_preservation_gates"

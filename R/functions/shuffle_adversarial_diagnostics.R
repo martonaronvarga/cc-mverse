@@ -41,7 +41,7 @@ compare_shuffle_multisets <- function(present_df, shuffle_df) {
       n_groups = 0L,
       n_count_mismatch_groups = 0L,
       n_multiset_mismatch_groups = 0L,
-      multiset_preserved = TRUE,
+      multiset_preserved = FALSE,
       stringsAsFactors = FALSE
     ))
   }
@@ -82,7 +82,7 @@ build_shuffle_adversarial_diagnostic <- function(present_df, shuffle_df, data_id
     shuffle_prev_cong_rt_slope = shuffle_slope,
     abs_shuffle_prev_cong_rt_slope = abs(shuffle_slope),
     slope_reduction = abs(present_slope) - abs(shuffle_slope),
-    shuffle_adversarial_pass = isTRUE(multiset$multiset_preserved) && is.finite(shuffle_slope) && abs(shuffle_slope) <= 5,
+    shuffle_adversarial_pass = isTRUE(multiset$multiset_preserved) && is.finite(shuffle_slope) && abs(shuffle_slope) <= (if (grepl("__log_rt__", data_id)) log1p(.01) else 5),
     stringsAsFactors = FALSE
   )
 }

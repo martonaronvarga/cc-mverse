@@ -12,7 +12,7 @@ library(arrow)
 #'
 #' @return Invisibly returns result; prints side-by-side comparison and stops if mismatch
 compare_extracted_result <- function(
-    model_rds,
+    model_rds_path,
     extracted_results_path,
     target_effect = function(coefs) {
       # Default: return all interaction terms (colon)

@@ -71,7 +71,9 @@ if [[ "$needs_rebuild" == true ]]; then
     chmod +x "$BINARY"
   else
     log "Nix not available, falling back to cargo build"
-    cargo build --release --target "$TARGET"
+    cargo build --locked --release --target "$TARGET"
+    mkdir -p "$(dirname "$BINARY")"
+    cp "target/$TARGET/release/process" "$BINARY"
   fi
 
 
@@ -122,12 +124,13 @@ fi
 # Step 4: Sync project files (R code, configs, scripts — NOT Rust target/)
 # --------------------------------------------------------------------------
 log "Syncing project to HPC..."
-rsync -avzq --delete \
+ssh "$HPC_HOST" "mkdir -p ${REMOTE_DIR}"
+rsync -avzq \
   --exclude='rust/target' \
   --exclude='.git' \
   --exclude='_targets' \
   --exclude='outputs' \
-  --exclude='data/processed' \
+  --exclude='data' --exclude='*.csv' --exclude='*.zip' --exclude='bin/process' \
   --exclude='logs/*.log' \
   --exclude='_config' \
   --exclude='docs' \
@@ -153,4 +156,4 @@ fi
 log "Verifying remote binary..."
 ssh "$HPC_HOST" "file ${REMOTE_BINARY} && ${REMOTE_BINARY} --help 2>&1 | head -3" || true
 
-log "Done. SSH in and run: cd ${REMOTE_DIR} && ./multiverse.sh hpc"
+log "Done. SSH in and run: cd ${REMOTE_DIR} && PROCESS_BIN=rust/target/release/process ./multiverse.sh hpc"

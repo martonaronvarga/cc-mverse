@@ -21,8 +21,8 @@ read_indexed_design <- function(input_path = "all_indexed.csv") {
     stop("Missing required columns: ", paste(missing, collapse = ", "))
   }
 
-  df$study <- infer_study_from_participant(df$participant_id)
-  df$source_row <- seq_len(nrow(df))
+  if (!"study" %in% names(df)) df$study <- infer_study_from_participant(df$participant_id)
+  if (!"source_row" %in% names(df)) df$source_row <- seq_len(nrow(df))
   df
 }
 
@@ -48,28 +48,19 @@ canonical_previous_fields <- function(df) {
   order_cols <- c("study", "participant_id", "block_index", "trial_index", "source_row")
   ord <- do.call(order, df[order_cols])
   sorted <- df[ord, , drop = FALSE]
+  if ("reconstructed_prev" %in% names(sorted) && !any(sorted$is_first_trial_block)) {
+    stop("Use the unfiltered indexed file to audit histories")
+  }
 
-  split_idx <- split(seq_len(nrow(sorted)), sorted$participant_id)
+  split_idx <- split(seq_len(nrow(sorted)), interaction(sorted$study, sorted$participant_id, sorted$block_index, drop = TRUE))
   sorted$canonical_prev_cong <- NA
   sorted$canonical_prev_correct <- NA
   sorted$canonical_is_first_trial <- NA
 
-  source_supplied_prev <- c("flanker", "primeprobe", "yang")
   for (idx in split_idx) {
-    study <- unique(sorted$study[idx])[[1]]
-    if (study %in% source_supplied_prev) {
-      sorted$canonical_prev_cong[idx] <- sorted$prev_cong[idx]
-      sorted$canonical_prev_correct[idx] <- sorted$prev_correct[idx]
-      if ("is_first_trial" %in% names(sorted)) {
-        sorted$canonical_is_first_trial[idx] <- coerce_logicalish(sorted$is_first_trial[idx])
-      } else {
-        sorted$canonical_is_first_trial[idx] <- c(TRUE, rep(FALSE, length(idx) - 1L))
-      }
-    } else {
-      sorted$canonical_prev_cong[idx] <- c(NA, head(sorted$cong[idx], -1))
-      sorted$canonical_prev_correct[idx] <- c(NA, head(sorted$correct[idx], -1))
-      sorted$canonical_is_first_trial[idx] <- c(TRUE, rep(FALSE, length(idx) - 1L))
-    }
+    sorted$canonical_prev_cong[idx] <- c(NA, head(sorted$cong[idx], -1))
+    sorted$canonical_prev_correct[idx] <- c(NA, head(sorted$correct[idx], -1))
+    sorted$canonical_is_first_trial[idx] <- c(TRUE, rep(FALSE, length(idx) - 1L))
   }
 
   sorted[order(sorted$source_row), , drop = FALSE]
@@ -84,12 +75,15 @@ cell_count_summary <- function(df) {
     ))
   }
 
+  df2$cong <- factor(df2$cong, levels = c(-1, 1))
+  df2$prev_cong <- factor(df2$prev_cong, levels = c(-1, 1))
   tab <- as.data.frame(
     xtabs(~ study + participant_id + cong + prev_cong, data = df2),
     stringsAsFactors = FALSE
   )
   names(tab)[names(tab) == "Freq"] <- "n"
 
+  tab <- tab[paste(tab$study, tab$participant_id) %in% paste(df2$study, df2$participant_id), ]
   aggregate(
     n ~ study + participant_id,
     data = tab,
@@ -171,11 +165,6 @@ build_design_integrity_audit <- function(input_path = "all_indexed.csv") {
   design_inventory$prev_correct_mismatch_rate <- design_inventory$prev_correct_mismatch / design_inventory$rows
   design_inventory$is_first_trial_mismatch_rate <- design_inventory$is_first_trial_mismatch / design_inventory$rows
 
-  cell_by_study <- aggregate(
-    cbind(min_cell_n, complete_four_cells) ~ study,
-    data = participant_summary,
-    FUN = function(x) c(min = min(x), median = stats::median(x), mean = mean(x))
-  )
   design_inventory$participants_with_complete_four_cells <- vapply(
     design_inventory$study,
     function(study) sum(participant_summary$study == study & participant_summary$complete_four_cells),
